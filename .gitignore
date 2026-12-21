@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+
+# Lockfiles
+*.lock
+Cargo.lock
+package-lock.json
+bun.lock
+bun.lockb
+yarn.lock
+pnpm-lock.yaml
+composer.lock
+poetry.lock
+Pipfile.lock
+Gemfile.lock
