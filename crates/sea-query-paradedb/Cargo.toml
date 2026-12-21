@@ -1,0 +1,28 @@
+[package]
+name = "sea-query-paradedb"
+description = "ParadeDB pg_search SQL AST, tokenizers, and index DDL builders for SeaQuery 1.0"
+documentation = "https://docs.rs/sea-query-paradedb"
+readme = "README.md"
+publish = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+vector = ["sea-query/postgres-vector"]
+
+[dependencies]
+sea-query.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+json5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sea-query = { workspace = true, features = ["derive"] }

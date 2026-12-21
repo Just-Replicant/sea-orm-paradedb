@@ -1,0 +1,157 @@
+//! Validation errors returned by ParadeDB SQL and DDL builders.
+
+use thiserror::Error;
+
+/// Error returned when a ParadeDB tokenizer, index DDL, or query builder
+/// receives invalid configuration or disallowed input.
+#[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
+pub enum ValidationError {
+    /// An unrecognized tokenizer name was supplied.
+    #[error("unknown ParadeDB tokenizer: {0:?}")]
+    UnknownTokenizer(String),
+
+    /// Token filters were attached to the `literal` tokenizer, which must preserve
+    /// source text verbatim. Use `literal_normalized` instead.
+    #[error(
+        "the `literal` tokenizer does not accept token filters; use `literal_normalized` instead"
+    )]
+    LiteralRejectsTokenFilters,
+
+    /// BM25 `k1` parameter was NaN, infinite, or outside `0.0..=100.0`.
+    #[error("invalid BM25 k1 value {0}: must be finite and within 0.0..=100.0")]
+    InvalidK1(f64),
+
+    /// BM25 `b` parameter was NaN, infinite, or outside `0.0..=1.0`.
+    #[error("invalid BM25 b value {0}: must be finite and within 0.0..=1.0")]
+    InvalidB(f64),
+
+    /// N-gram or edge n-gram bounds were invalid (`min == 0` or `max < min`).
+    #[error("invalid ngram bounds (min={min}, max={max}): require min >= 1 and max >= min")]
+    InvalidNgramBounds {
+        /// Minimum gram length.
+        min: usize,
+        /// Maximum gram length.
+        max: usize,
+    },
+
+    /// `positions=true` was set on an ngram tokenizer whose min and max gram sizes differ.
+    #[error("ngram positions=true requires min == max, got min={min}, max={max}")]
+    InvalidNgramPositions {
+        /// Minimum gram length.
+        min: usize,
+        /// Maximum gram length.
+        max: usize,
+    },
+
+    /// `regex_pattern` tokenizer received an empty regex pattern.
+    #[error("regex_pattern tokenizer requires a non-empty pattern")]
+    EmptyRegexPattern,
+
+    /// Field alias failed the SQL identifier allowlist check.
+    #[error("invalid alias {0:?}: must be 1..=63 ASCII characters matching [A-Za-z_][A-Za-z0-9_]*")]
+    InvalidAlias(String),
+
+    /// Token length filter bounds were invalid (`remove_short == 0`, `remove_long == 0`, or `remove_short > remove_long`).
+    #[error(
+        "invalid token length filter (remove_short={remove_short:?}, remove_long={remove_long:?})"
+    )]
+    InvalidTokenLength {
+        /// Minimum token length to keep (tokens shorter than this are removed).
+        remove_short: Option<usize>,
+        /// Maximum token length to keep (tokens longer than this are removed).
+        remove_long: Option<usize>,
+    },
+
+    /// A tokenizer or index option value failed validation.
+    #[error("invalid value {value:?} for option `{option}`: {reason}")]
+    InvalidOptionValue {
+        /// Option name.
+        option: &'static str,
+        /// Rejected value.
+        value: String,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
+
+    /// Index DDL was built without an index name.
+    #[error("ParadeDB index name must not be empty")]
+    MissingIndexName,
+
+    /// Index DDL was built without a target table.
+    #[error("ParadeDB index statement requires a target table via .on(...)")]
+    MissingTable,
+
+    /// Index DDL was built with no indexed columns, fields, or vector field.
+    #[error("ParadeDB index statement requires at least one key, field, or vector column")]
+    EmptyIndexFields,
+
+    /// More than one vector column was added to a single ParadeDB index.
+    #[error("ParadeDB indexes support at most one vector column per index")]
+    MultipleVectorFields,
+
+    /// Vector dimensions were outside `1..=16_000`.
+    #[error("invalid pdb.vector dimensions {0}: must be within 1..=16000")]
+    InvalidVectorDimensions(u32),
+
+    /// `replication` index option was neither `1` nor `2`.
+    #[error("invalid replication value {0}: must be 1 or 2")]
+    InvalidReplication(u8),
+
+    /// `quantization` index option violated ParadeDB layer/bit-width constraints.
+    #[error("invalid quantization configuration: {reason}")]
+    InvalidQuantization {
+        /// Human-readable reason.
+        reason: String,
+    },
+
+    /// `training_sample_ratio` was NaN, infinite, or outside `0.0..=1.0`.
+    #[error("invalid training_sample_ratio {0}: must be finite and within 0.0..=1.0")]
+    InvalidTrainingSampleRatio(f64),
+
+    /// `target_segment_count` was zero.
+    #[error("invalid target_segment_count {0}: must be >= 1")]
+    InvalidTargetSegmentCount(u32),
+
+    /// `target_leaf_size` was zero.
+    #[error("invalid target_leaf_size {0}: must be >= 1")]
+    InvalidTargetLeafSize(u32),
+
+    /// `ALTER INDEX` was built with no `SET` or `RESET` options.
+    #[error("ALTER INDEX statement requires at least one SET or RESET option")]
+    EmptyAlterOptions,
+
+    /// A composite field had no columns.
+    #[error("composite ParadeDB field requires at least one column")]
+    EmptyCompositeColumns,
+
+    /// A JSON sub-path had an empty path or empty segment.
+    #[error("JSON sub-path must contain at least one non-empty key")]
+    EmptyJsonPath,
+
+    /// A concurrent DDL operation was attempted inside an active transaction.
+    #[error(
+        "CONCURRENTLY cannot run inside a transaction; set MigrationTrait::use_transaction() to Some(false)"
+    )]
+    ConcurrentInTransaction,
+
+    /// Partial-index `WHERE` SQL could not be rendered.
+    #[error("failed to render partial-index WHERE predicate: {0}")]
+    InvalidWhereClause(String),
+
+    /// An indexed SQL expression could not be rendered.
+    #[error("failed to render indexed SQL expression: {0}")]
+    InvalidExpression(String),
+
+    /// PostgreSQL rejected more than 32 index columns and no composite wrapper was used.
+    #[error(
+        "ParadeDB index has {0} columns; PostgreSQL allows 32. Wrap extra fields in ParadeDbField::composite"
+    )]
+    TooManyIndexColumns(usize),
+
+    /// A vector index used a scalar `partition_by` without opting into the required GUC.
+    #[error(
+        "vector indexes partition by the vector field unless partition_by is '' or the vector column; other partition_by values require .allow_scalar_partition() and SET paradedb.vector_allow_scalar_partition = on"
+    )]
+    VectorScalarPartitionRequiresGuc,
+}
