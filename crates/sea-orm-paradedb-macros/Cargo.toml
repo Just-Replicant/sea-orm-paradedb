@@ -1,0 +1,18 @@
+[package]
+name = "sea-orm-paradedb-macros"
+description = "Derive macros for sea-orm-paradedb search results"
+documentation = "https://docs.rs/sea-orm-paradedb-macros"
+readme = "README.md"
+publish = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
