@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p sea-query-paradedb --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p sea-orm-paradedb --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p sea-orm-paradedb-macros --all-targets --all-features -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p sea-query-paradedb --all-features
+      - run: cargo test -p sea-orm-paradedb --all-features
+      - run: cargo test --workspace --all-features
+
+  live-pg17:
+    name: live ParadeDB PG 17
+    runs-on: ubuntu-latest
+    services:
+      paradedb:
+        image: paradedb/paradedb:0.28.3-pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live ParadeDB tests
+        env:
+          PARADEDB_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
