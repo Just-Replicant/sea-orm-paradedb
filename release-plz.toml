@@ -1,0 +1,24 @@
+[workspace]
+changelog_update = true
+dependencies_update = false
+git_release_enable = true
+git_tag_enable = true
+git_tag_name = "{{ package }}-v{{ version }}"
+publish = true
+publish_timeout = "15m"
+release_always = false
+semver_check = true
+semver_check_features = [[], ["default"], ["runtime", "migration", "vector", "macros"]]
+
+[[package]]
+name = "sea-query-paradedb"
+changelog_path = "CHANGELOG.md"
+
+[[package]]
+name = "sea-orm-paradedb-macros"
+changelog_path = "CHANGELOG.md"
+
+[[package]]
+name = "sea-orm-paradedb"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["sea-query-paradedb", "sea-orm-paradedb-macros"]
