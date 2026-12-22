@@ -1,6 +1,8 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is pulled transitively by sea-orm 2.0.4, sea-query 1.0.2, and sqlx 0.9.1; this workspace does not depend on chrono directly and cannot replace it until those crates migrate." },
+]
 
 [licenses]
 version = 2

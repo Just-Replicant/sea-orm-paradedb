@@ -4,8 +4,9 @@
 .DS_Store
 
 # Lockfiles
+# Cargo.lock is committed so CI, cargo deny, and cargo publish --locked stay reproducible.
 *.lock
-Cargo.lock
+!Cargo.lock
 package-lock.json
 bun.lock
 bun.lockb
