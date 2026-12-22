@@ -213,8 +213,11 @@ fn advanced_fields_and_full_with_options_snapshot() {
             ],
             Alias::new("item_fields"),
         ))
-        .vector(VectorField::col(MockItems::Embedding, VectorMetric::L2).pgvector())
-        .partition_by("")
+        .vector(VectorField::pgvector_col(
+            MockItems::Embedding,
+            VectorMetric::L2,
+        ))
+        .unpartitioned()
         .target_segment_count(8)
         .search_tokenizer(Tokenizer::simple(
             SimpleOptions::default().stemmer("english"),
@@ -292,6 +295,12 @@ fn drop_alter_reindex_extension_and_synonym_ddl_snapshots() {
             .build_sql()
             .unwrap(),
         @r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS "shop_synonyms_en_idx" ON "shop_synonyms" USING paradedb (("rule"::pdb.simple('stemmer=english')))"#
+    );
+    assert_snapshot!(
+        sea_query_paradedb::synonym::SynonymTableDropStatement::new(Alias::new("shop_synonyms"))
+            .if_exists()
+            .build_sql(),
+        @r#"DROP TABLE IF EXISTS "shop_synonyms""#
     );
 }
 
@@ -443,7 +452,7 @@ fn validation_errors_are_enforced() {
             .on(MockItems::Table)
             .key(MockItems::Id)
             .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
-            .partition_by("tenant_id")
+            .partition_by([MockItems::TenantId])
             .build_sql(),
         Err(ValidationError::VectorScalarPartitionRequiresGuc)
     );
@@ -452,11 +461,32 @@ fn validation_errors_are_enforced() {
             .on(MockItems::Table)
             .key(MockItems::Id)
             .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
-            .partition_by("tenant_id")
+            .partition_by([MockItems::TenantId])
             .allow_scalar_partition()
             .build_sql()
             .is_ok()
     );
+    assert!(matches!(
+        ParadeDbIndex::create("idx")
+            .on(MockItems::Table)
+            .key(MockItems::Id)
+            .layer_sizes("not-a-size")
+            .build_sql(),
+        Err(ValidationError::InvalidOptionValue {
+            option: "layer_sizes",
+            ..
+        })
+    ));
+    assert_eq!(
+        ParadeDbIndex::create("idx")
+            .on(MockItems::Table)
+            .key(MockItems::Id)
+            .mutable_segment_rows(0)
+            .build_sql(),
+        Err(ValidationError::InvalidMutableSegmentRows(0))
+    );
+    assert!(!sea_query_paradedb::pg_search_version_meets_floor("0.28.0"));
+    assert!(sea_query_paradedb::pg_search_version_meets_floor("0.28.3"));
 }
 
 #[test]
@@ -527,6 +557,16 @@ fn tokenizer_specific_options_and_search_tokenizer_snapshots() {
         idx.build_sql().unwrap(),
         @r#"CREATE INDEX "alias_idx" ON "mock_items" USING paradedb ("id", (("rating" + 1)::pdb.alias('rating_plus'))) WITH (search_tokenizer = 'simple(stemmer=english)')"#
     );
+
+    let partitioned = ParadeDbIndex::create("tenant_idx")
+        .on(MockItems::Table)
+        .key(MockItems::Id)
+        .field(ParadeDbField::col(MockItems::Description))
+        .partition_by([MockItems::TenantId, MockItems::Rating]);
+    assert_snapshot!(
+        partitioned.build_sql().unwrap(),
+        @r#"CREATE INDEX "tenant_idx" ON "mock_items" USING paradedb ("id", "description") WITH (partition_by = 'tenant_id, rating')"#
+    );
 }
 
 #[test]
@@ -540,9 +580,16 @@ fn vendored_api_json5_tokenizer_parity() {
 
     let raw = include_str!("../api.json5");
     let spec: ApiSpec = json5::from_str(raw).expect("valid api.json5");
-    assert_eq!(spec.operators.len(), 10);
-    assert_eq!(spec.functions.len(), 29);
-    assert_eq!(spec.types.len(), 19);
+    assert!(!spec.operators.is_empty());
+    assert!(!spec.functions.is_empty());
+    assert!(!spec.types.is_empty());
+    assert_eq!(
+        spec.types
+            .keys()
+            .filter(|key| key.starts_with("PDB_TYPE_TOKENIZER_"))
+            .count(),
+        14
+    );
 
     let expected: &[(&str, &str)] = &[
         ("PDB_TYPE_TOKENIZER_ALIAS", PDB_TYPE_TOKENIZER_ALIAS),

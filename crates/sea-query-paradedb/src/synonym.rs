@@ -8,6 +8,17 @@ use crate::tokenizer::Tokenizer;
 
 /// Builder for a ParadeDB synonym table:
 /// `CREATE TABLE [IF NOT EXISTS] "table" ("id" SERIAL PRIMARY KEY, "rule" pdb.synonym_rule NOT NULL)`.
+///
+/// ```
+/// use sea_query::Alias;
+/// use sea_query_paradedb::synonym::SynonymTableCreateStatement;
+///
+/// let sql = SynonymTableCreateStatement::new(Alias::new("shop_synonyms"))
+///     .if_not_exists()
+///     .build_sql()
+///     .unwrap();
+/// assert!(sql.contains("pdb.synonym_rule"));
+/// ```
 #[derive(Debug, Clone)]
 pub struct SynonymTableCreateStatement {
     table: TableRef,
@@ -62,6 +73,42 @@ impl SynonymTableCreateStatement {
         sql.push_str(&quote_iden(&self.rule_column));
         sql.push_str(" pdb.synonym_rule NOT NULL)");
         Ok(sql)
+    }
+}
+
+/// Builder for `DROP TABLE [IF EXISTS] "table"`.
+#[derive(Debug, Clone)]
+pub struct SynonymTableDropStatement {
+    table: TableRef,
+    if_exists: bool,
+}
+
+impl SynonymTableDropStatement {
+    /// Creates a synonym table drop builder.
+    #[must_use]
+    pub fn new<T: IntoTableRef>(table: T) -> Self {
+        Self {
+            table: table.into_table_ref(),
+            if_exists: false,
+        }
+    }
+
+    /// Emits `IF EXISTS`.
+    #[must_use]
+    pub fn if_exists(mut self) -> Self {
+        self.if_exists = true;
+        self
+    }
+
+    /// Renders PostgreSQL `DROP TABLE` DDL for the synonym table.
+    #[must_use]
+    pub fn build_sql(&self) -> String {
+        let mut sql = String::from("DROP TABLE ");
+        if self.if_exists {
+            sql.push_str("IF EXISTS ");
+        }
+        sql.push_str(&render_table_ref(&self.table));
+        sql
     }
 }
 

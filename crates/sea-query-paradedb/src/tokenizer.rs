@@ -1079,6 +1079,15 @@ impl Tokenizer {
 
     /// Renders this tokenizer as a ParadeDB SQL cast target
     /// (e.g. `pdb.simple('stemmer=english', 'k1=0.9', 'b=0.3', 'pnorms=true')`).
+    ///
+    /// ```
+    /// use sea_query_paradedb::tokenizer::{SimpleOptions, Tokenizer};
+    ///
+    /// let sql = Tokenizer::simple(SimpleOptions::default().stemmer("english"))
+    ///     .to_sql_cast()
+    ///     .unwrap();
+    /// assert_eq!(sql, "pdb.simple('stemmer=english')");
+    /// ```
     pub fn to_sql_cast(&self) -> Result<String, ValidationError> {
         let mut args = Vec::new();
         self.collect_args(&mut args, ArgStyle::SqlCast)?;

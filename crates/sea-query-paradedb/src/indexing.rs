@@ -16,6 +16,9 @@ pub const MAX_INDEX_COLUMNS: usize = 32;
 pub const VECTOR_ALLOW_SCALAR_PARTITION_SQL: &str =
     "SET paradedb.vector_allow_scalar_partition = on";
 
+/// Restores [`VECTOR_ALLOW_SCALAR_PARTITION_SQL`] after index DDL.
+pub const VECTOR_RESET_SCALAR_PARTITION_SQL: &str = "RESET paradedb.vector_allow_scalar_partition";
+
 /// Maximum vector dimensions supported by `pdb.vector(N)`.
 pub const MAX_VECTOR_DIMENSIONS: u32 = 16_000;
 
@@ -66,6 +69,10 @@ pub fn pdb_vector_type(dimensions: u32) -> Result<String, ValidationError> {
 /// A vector column entry in a ParadeDB index (`embedding pdb.vector_cosine_ops`).
 ///
 /// ParadeDB supports at most one vector column per index.
+///
+/// Use [`VectorField::col`] for native `pdb.vector(N)` columns and
+/// [`VectorField::pgvector_col`] for existing pgvector `vector(N)` columns.
+/// `pdb.vector_*_ops` and `vector_*_ops` are not interchangeable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorField {
     column: DynIden,
@@ -75,12 +82,27 @@ pub struct VectorField {
 
 impl VectorField {
     /// Creates a vector field using ParadeDB's native `pdb.vector_*_ops` operator class.
+    ///
+    /// The column type must be `pdb.vector(N)`.
     #[must_use]
     pub fn col<C: IntoIden>(column: C, metric: VectorMetric) -> Self {
         Self {
             column: column.into_iden(),
             metric,
             opclass: VectorOpClass::ParadeDb,
+        }
+    }
+
+    /// Creates a vector field using pgvector's `vector_*_ops` operator class.
+    ///
+    /// The column type must be pgvector `vector(N)`. ParadeDB rejects
+    /// `vector_*_ops` on native `pdb.vector` columns.
+    #[must_use]
+    pub fn pgvector_col<C: IntoIden>(column: C, metric: VectorMetric) -> Self {
+        Self {
+            column: column.into_iden(),
+            metric,
+            opclass: VectorOpClass::PgVector,
         }
     }
 
@@ -496,29 +518,20 @@ impl ParadeDbIndexOptions {
             entries.push(format!("replication = {rep}"));
         }
         if let Some(ref ls) = self.layer_sizes {
-            if ls.trim().is_empty() {
-                return Err(ValidationError::InvalidOptionValue {
-                    option: "layer_sizes",
-                    value: ls.clone(),
-                    reason: "must not be empty; use '0' to disable foreground merging",
-                });
-            }
+            validate_layer_sizes("layer_sizes", ls)?;
             entries.push(format!("layer_sizes = {}", quote_sql_string(ls)));
         }
         if let Some(ref bls) = self.background_layer_sizes {
-            if bls.trim().is_empty() {
-                return Err(ValidationError::InvalidOptionValue {
-                    option: "background_layer_sizes",
-                    value: bls.clone(),
-                    reason: "must not be empty; use '0' to disable background merging",
-                });
-            }
+            validate_layer_sizes("background_layer_sizes", bls)?;
             entries.push(format!(
                 "background_layer_sizes = {}",
                 quote_sql_string(bls)
             ));
         }
         if let Some(rows) = self.mutable_segment_rows {
+            if rows == 0 {
+                return Err(ValidationError::InvalidMutableSegmentRows(rows));
+            }
             entries.push(format!("mutable_segment_rows = {rows}"));
         }
         Ok(entries)
@@ -562,6 +575,31 @@ impl ParadeDbIndex {
 }
 
 /// Builder for `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON table USING paradedb (...) [WITH (...)] [WHERE ...]`.
+///
+/// PostgreSQL creates the index in the same schema as the target table, so the
+/// index name itself is unqualified. Qualify the table with `.on((schema, table))`
+/// when needed.
+///
+/// ```
+/// use sea_query_paradedb::indexing::{ParadeDbField, ParadeDbIndex};
+/// use sea_query_paradedb::tokenizer::{LiteralOptions, SimpleOptions, Tokenizer};
+///
+/// let sql = ParadeDbIndex::create("search_idx")
+///     .on("items")
+///     .key("id")
+///     .field(
+///         ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+///             SimpleOptions::default().stemmer("english"),
+///         )),
+///     )
+///     .field(
+///         ParadeDbField::col("category")
+///             .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
+///     )
+///     .build_sql()
+///     .unwrap();
+/// assert!(sql.contains("USING paradedb"));
+/// ```
 #[derive(Debug, Clone)]
 pub struct ParadeDbIndexCreateStatement {
     name: String,
@@ -649,11 +687,34 @@ impl ParadeDbIndexCreateStatement {
         self
     }
 
-    /// Sets `WITH (partition_by = '...')`. Pass `""` to disable vector partitioning.
+    /// Sets `WITH (partition_by = 'col1, col2')` from one or more columns.
+    ///
+    /// Pass an empty iterator or call [`Self::unpartitioned`] to emit
+    /// `partition_by = ''` and disable automatic vector partitioning.
     #[must_use]
-    pub fn partition_by(mut self, partition_by: impl Into<String>) -> Self {
+    pub fn partition_by<I, C>(mut self, columns: I) -> Self
+    where
+        I: IntoIterator<Item = C>,
+        C: IntoIden,
+    {
+        self.options.partition_by = Some(join_partition_columns(columns));
+        self
+    }
+
+    /// Sets `WITH (partition_by = '...')` from a preformatted column list.
+    ///
+    /// Prefer [`Self::partition_by`] for typed columns. Pass `""` to disable
+    /// vector partitioning.
+    #[must_use]
+    pub fn partition_by_raw(mut self, partition_by: impl Into<String>) -> Self {
         self.options.partition_by = Some(partition_by.into());
         self
+    }
+
+    /// Disables automatic vector partitioning (`partition_by = ''`).
+    #[must_use]
+    pub fn unpartitioned(self) -> Self {
+        self.partition_by_raw("")
     }
 
     /// Allows a vector index to `partition_by` a scalar column.
@@ -1000,11 +1061,28 @@ impl ParadeDbIndexAlterStatement {
         self
     }
 
-    /// Sets `partition_by`.
+    /// Sets `partition_by` from one or more columns.
     #[must_use]
-    pub fn partition_by(mut self, partition_by: impl Into<String>) -> Self {
+    pub fn partition_by<I, C>(mut self, columns: I) -> Self
+    where
+        I: IntoIterator<Item = C>,
+        C: IntoIden,
+    {
+        self.options.partition_by = Some(join_partition_columns(columns));
+        self
+    }
+
+    /// Sets `partition_by` from a preformatted column list.
+    #[must_use]
+    pub fn partition_by_raw(mut self, partition_by: impl Into<String>) -> Self {
         self.options.partition_by = Some(partition_by.into());
         self
+    }
+
+    /// Disables automatic vector partitioning (`partition_by = ''`).
+    #[must_use]
+    pub fn unpartitioned(self) -> Self {
+        self.partition_by_raw("")
     }
 
     /// Sets `target_segment_count`.
@@ -1269,11 +1347,57 @@ fn render_where_condition(cond: &Condition) -> Result<String, ValidationError> {
     let sql = Query::select()
         .cond_where(cond.clone())
         .to_string(PostgresQueryBuilder);
-    sql.strip_prefix("SELECT  WHERE ")
-        .or_else(|| sql.strip_prefix("SELECT WHERE "))
-        .map(str::to_string)
+    sql.split_once(" WHERE ")
+        .map(|(_, where_sql)| where_sql.trim().to_string())
         .filter(|where_sql| !where_sql.is_empty())
         .ok_or(ValidationError::InvalidWhereClause(sql))
+}
+
+fn join_partition_columns<I, C>(columns: I) -> String
+where
+    I: IntoIterator<Item = C>,
+    C: IntoIden,
+{
+    columns
+        .into_iter()
+        .map(|column| column.into_iden().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn validate_layer_sizes(option: &'static str, value: &str) -> Result<(), ValidationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::InvalidOptionValue {
+            option,
+            value: value.to_string(),
+            reason: "must not be empty; use '0' to disable merging",
+        });
+    }
+    if trimmed == "0" {
+        return Ok(());
+    }
+    for part in trimmed.split(',') {
+        if !is_layer_size_token(part.trim()) {
+            return Err(ValidationError::InvalidOptionValue {
+                option,
+                value: value.to_string(),
+                reason: "must be '0' or a comma-separated list of sizes such as '100KB, 1MB'",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_layer_size_token(token: &str) -> bool {
+    let digit_count = token.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_count == 0 {
+        return false;
+    }
+    matches!(
+        token[digit_count..].to_ascii_uppercase().as_str(),
+        "" | "KB" | "MB" | "GB" | "TB"
+    )
 }
 
 fn validate_partition_by(partition_by: &str) -> Result<(), ValidationError> {

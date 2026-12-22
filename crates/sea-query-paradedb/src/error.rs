@@ -154,4 +154,17 @@ pub enum ValidationError {
         "vector indexes partition by the vector field unless partition_by is '' or the vector column; other partition_by values require .allow_scalar_partition() and SET paradedb.vector_allow_scalar_partition = on"
     )]
     VectorScalarPartitionRequiresGuc,
+
+    /// `mutable_segment_rows` was zero.
+    #[error("invalid mutable_segment_rows {0}: must be >= 1")]
+    InvalidMutableSegmentRows(u64),
+
+    /// Installed `pg_search` is older than the supported floor.
+    #[error("pg_search {found} is below the supported floor {floor}")]
+    UnsupportedPgSearchVersion {
+        /// Version reported by `pg_extension.extversion` or `pdb.version_info()`.
+        found: String,
+        /// Minimum supported version.
+        floor: &'static str,
+    },
 }
