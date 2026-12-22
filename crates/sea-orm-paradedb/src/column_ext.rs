@@ -1,0 +1,88 @@
+//! SeaORM `ColumnTrait` and `EntityTrait` extension traits for ParadeDB lexical search.
+
+use sea_orm::{ColumnTrait, EntityTrait};
+use sea_query::{Expr, Value};
+
+use crate::error::ValidationError;
+use crate::expr::{IntoPdbRhs, IntoPdbTermSet, ParadeDbExpr};
+use crate::query::PdbQuery;
+use crate::search::{self, MoreLikeThisOptions};
+
+/// Extension trait adding ParadeDB lexical search operators to any SeaORM [`ColumnTrait`].
+///
+/// Works directly inside `Entity::find().filter(...)`.
+pub trait ParadeDbColumnExt: ColumnTrait {
+    /// Emits `"table"."col" @@@ query` for any [`PdbQuery`]
+    /// (such as `search::all()`, `search::parse(...)`, `search::regex(...)`, or a [`crate::proximity::ProximityExpr`]).
+    fn pdb_search(&self, query: impl Into<PdbQuery>) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_search(query)
+    }
+
+    /// Emits `"table"."col" ||| rhs` (tokenized match disjunction: any token).
+    fn pdb_match_any(&self, rhs: impl IntoPdbRhs) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_match_any(rhs)
+    }
+
+    /// Emits `"table"."col" &&& rhs` (tokenized match conjunction: all tokens).
+    fn pdb_match_all(&self, rhs: impl IntoPdbRhs) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_match_all(rhs)
+    }
+
+    /// Emits `"table"."col" === rhs` (exact finalized token or scalar match).
+    ///
+    /// Numeric arrays are not valid `===` right-hand sides. Use [`Self::pdb_term_set`]
+    /// for `int4[]` / `int8[]` membership.
+    fn pdb_term(&self, rhs: impl IntoPdbRhs) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_term(rhs)
+    }
+
+    /// Emits `"table"."col" @@@ pdb.term_set($1)` (exact match against any value in the array).
+    ///
+    /// Works for both text and numeric arrays. Empty arrays bind cleanly and match 0 rows.
+    fn pdb_term_set(&self, values: impl IntoPdbTermSet) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_term_set(values)
+    }
+
+    /// Emits `"table"."col" ### rhs` (ordered phrase match).
+    fn pdb_phrase(&self, rhs: impl IntoPdbRhs) -> Expr {
+        Expr::col((self.entity_name(), *self)).pdb_phrase(rhs)
+    }
+
+    /// Casts this column to an aliased indexed field: `"table"."col"::pdb.alias('<alias>')`.
+    fn pdb_alias(&self, alias: &str) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).pdb_alias(alias)
+    }
+
+    /// Emits `"table"."key" @@@ pdb.more_like_this(id, ...)` where `self` is the unique key column.
+    fn pdb_more_like_this_id<V: Into<Value>>(
+        &self,
+        id: V,
+        opts: MoreLikeThisOptions,
+    ) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).pdb_more_like_this_id(id, opts)
+    }
+
+    /// Emits `"table"."key" @@@ pdb.more_like_this(doc_json, ...)` where `self` is the unique key column.
+    fn pdb_more_like_this_doc(
+        &self,
+        doc: &serde_json::Value,
+        opts: MoreLikeThisOptions,
+    ) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).pdb_more_like_this_doc(doc, opts)
+    }
+}
+
+impl<T: ColumnTrait> ParadeDbColumnExt for T {}
+
+/// Extension trait adding table-level `@@@` search predicates to SeaORM [`EntityTrait`].
+///
+/// Emits `"table" @@@ query`, which ParadeDB supports for `pdb.parse(...)` and `pdb.all()`.
+/// Schema-qualified entities emit `"schema"."table" @@@ query`.
+pub trait ParadeDbEntityExt: EntityTrait {
+    /// Emits `"table" @@@ query`, qualified with `schema_name` when the entity sets one.
+    fn pdb_search(query: impl Into<PdbQuery>) -> Expr {
+        search::table_search(Self::default().table_ref(), query)
+    }
+}
+
+impl<E: EntityTrait> ParadeDbEntityExt for E {}

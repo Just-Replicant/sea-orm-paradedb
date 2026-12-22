@@ -1941,6 +1941,7 @@ dependencies = [
  "sea-orm-paradedb-macros",
  "sea-query",
  "sea-query-paradedb",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
