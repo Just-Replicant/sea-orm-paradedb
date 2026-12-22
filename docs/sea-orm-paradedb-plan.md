@@ -266,7 +266,7 @@ Builders that can fail validation return `Result<_, ValidationError>`. Infallibl
 | `##` / `##>` | Proximity clause (any order / in order) | `pdb.proximity(...)` / `proximity_in_order(...)` | `prox.within(n, rhs)` / `within_ordered(n, rhs)` |
 | `<->` / `<=>` / `<#>` | Vector L2, cosine, and inner-product distance | `pdb.vector_{l2,cosine,ip}_ops` or pgvector `vector_*_ops` | `col.l2_distance(v)` / `cosine_distance(v)` / `inner_product(v)` |
 
-`===` treats the right-hand string as a finalized token. Default tokenizers lowercase, so search for `running`. Index exact original strings with the `literal` tokenizer. A `text[]` right-hand side is a term set. Numeric term sets use `pdb.term_set(ARRAY[...])`. Empty term arrays return 0 rows.
+`===` treats the right-hand string as a finalized token. Default tokenizers lowercase, so search for `running`. Index exact original strings with the `literal` tokenizer. A `text[]` right-hand side is a term set. Numeric arrays are not valid `===` right-hand sides; numeric term sets use `pdb.term_set(ARRAY[...])` / `pdb_term_set`. Empty term arrays return 0 rows. `Contains` matches indexed ranges contained by the query range. `Within` matches indexed ranges that contain the query range.
 
 `pdb.all()` and `pdb.parse()` accept either an indexed key column or the table name / alias on the left-hand side of `@@@`. Docs show `mock_items @@@ pdb.all()`. Examples in this plan use `id @@@ pdb.all()` because SeaORM queries already have the entity key. Both shapes are valid.
 
@@ -319,9 +319,9 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
 | `pdb.regex` / `pdb.regex_phrase` | Regex token and regex phrase matching | `search::regex(pat)` / `search::regex_phrase(pats, opts)` |
 | `pdb.phrase_prefix(terms)` | Prefix-aware phrase autocomplete | `search::phrase_prefix(terms, max_expansion)` |
 | `pdb.phrase_array(terms)` | Pretokenized phrase match | `search::phrase_array(terms)` |
-| `pdb.range(range)` | Match values inside a Postgres range | `search::range(range)` |
+| `pdb.range(range)` | Match values inside a Postgres range | `search::range(BoundRange)` / `search::range_bound(BoundRange)` |
 | `pdb.range_term(value)` | Range field contains a term | `search::range_term_value(value)` |
-| `pdb.range_term(range, rel)` | Range term with relation (`Intersects`, `Contains`, `Within`) | `search::range_term(range, RangeTermRelation)` |
+| `pdb.range_term(range, rel)` | Range term with relation (`Intersects`, `Contains`, `Within`) | `search::range_term(BoundRange, RangeTermRelation)` |
 | `pdb.term_set(values)` | Match any value from an array | `search::term_set(values)` |
 | `pdb.fuzzy_term(...)` | Fuzzy exact-token query | `search::fuzzy_term(value, opts)` |
 | `id @@@ pdb.more_like_this(id \| json, ...)` | Document similarity. Left-hand side is the unique key column | `key.pdb_more_like_this_id(id, opts)` / `key.pdb_more_like_this_doc(doc, opts)` |
@@ -806,13 +806,13 @@ use sea_orm_paradedb::prelude::*;
 use sea_orm_paradedb::search;
 
 // SELECT pdb.expand($1, "rule") FROM "shop_synonyms"
-let expanded = search::expand_subquery(term, shop_synonyms::Column::Rule, shop_synonyms::Entity);
+let expanded = search::expand_subquery(term, shop_synonyms::Column::Rule, shop_synonyms::Entity)?;
 let cond = mock_items::Column::Description.pdb_match_any(expanded);
 
 let _ = mock_items::Entity::find().filter(cond);
 ```
 
-`search::expand_subquery` returns a SeaQuery subquery expression. It does not call `.from()` on the expand builder.
+`search::expand_subquery` returns a `PdbQuery` wrapping the SeaQuery subquery and rejects an empty query string. Pass it to `pdb_match_any`, `pdb_phrase`, or `pdb_search`. It does not call `.from()` on the expand builder.
 
 ### Hybrid Reciprocal Rank Fusion
 

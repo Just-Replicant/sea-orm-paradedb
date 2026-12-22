@@ -10,6 +10,26 @@ This workspace publishes three crates:
 | [`sea-orm-paradedb`](crates/sea-orm-paradedb) | SeaORM 2.0 facade and migration helpers |
 | [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | Derive macros for later search-result mapping |
 
+## Phase 2 surface
+
+- Lexical operators `@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`
+- Query builders for parse, match, phrase, regex, range, term set, More Like This, exists, and synonym expand
+- RHS modifiers `fuzzy`, `boost` (`-2048..=2048`), `const`, `slop`, and search-time tokenizer casts
+- Bound PostgreSQL ranges via `BoundRange` (`pdb.range($1::int4range)`), including exact decimal, date, and timestamp bounds
+- `pdb.parse` stays strict by default and is capped at 512 characters
+
+```rust
+use sea_query::{Expr, ExprTrait};
+use sea_orm_paradedb::prelude::*;
+
+let shoes = Expr::col("description").pdb_match_any("running shoes");
+let rating = Expr::col("rating").pdb_search(range(
+    BoundRange::int4(RangeLimit::Inclusive(4), RangeLimit::Inclusive(5))?,
+));
+```
+
+`pdb.exists()` requires the searched field to be indexed with `columnar=true`. Range helpers bind a validated `BoundRange` and cast it to an allowlisted PostgreSQL range type. Numeric membership uses `pdb_term_set`, not `===`.
+
 ## Phase 1 surface
 
 - All 13 ParadeDB tokenizers, token filters, and field options
