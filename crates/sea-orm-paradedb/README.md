@@ -14,6 +14,20 @@ Re-exports [`sea-query-paradedb`](https://docs.rs/sea-query-paradedb) and, with 
 | `vector` | no | Optional SeaORM/SeaQuery pgvector type support. `VectorField` DDL works without this feature |
 | `macros` | no | Re-exports `sea-orm-paradedb-macros` |
 
+## Lexical search
+
+```rust
+use sea_query::{Expr, ExprTrait};
+use sea_orm_paradedb::prelude::*;
+
+let filter = Expr::col("description").pdb_match_any(fuzzy("runing shose", 2)?);
+let rating = Expr::col("rating").pdb_search(range(
+    BoundRange::int4(RangeLimit::Inclusive(4), RangeLimit::Inclusive(5))?,
+));
+```
+
+The prelude exports the Phase 2 search builders, including `parse`, `match_query`, `regex`, `exists`, and `range`. `pdb.parse` is capped at 512 characters. `::pdb.boost` accepts finite factors in `-2048..=2048`. `pdb.exists()` requires `columnar=true` on the searched field. Range helpers bind a validated `BoundRange`. Numeric membership uses `pdb_term_set`, not `===`. Entity `pdb_search` qualifies the table with `schema_name` when one is set.
+
 ## Migrations
 
 ```rust
