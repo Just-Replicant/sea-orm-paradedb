@@ -1,9 +1,10 @@
+# Keep this workflow disabled until sea-query-paradedb, sea-orm-paradedb-macros,
+# and sea-orm-paradedb 0.1.0 have been published manually to crates.io.
+# After those names exist, restore the `push` trigger on `main`.
 name: Release-plz
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
   release-plz-release:
