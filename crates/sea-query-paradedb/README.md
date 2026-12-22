@@ -48,4 +48,28 @@ Use `VectorField::col` for native `pdb.vector(N)` columns (`pdb.vector_*_ops`) a
 
 `build_sql` returns [`ValidationError`](https://docs.rs/sea-query-paradedb/latest/sea_query_paradedb/enum.ValidationError.html) for invalid tokenizers, BM25 parameters, vector options, layer sizes, and partial-index predicates.
 
+## Lexical search
+
+```rust
+use sea_query::{Expr, ExprTrait};
+use sea_query_paradedb::range::{BoundRange, RangeLimit};
+use sea_query_paradedb::search::{self, MatchOptions, ParseOptions};
+use sea_query_paradedb::tokenizer::{Tokenizer, WhitespaceOptions};
+use sea_query_paradedb::ParadeDbExpr;
+
+let predicate = Expr::col("description").pdb_search(
+    search::match_query(
+        "running shoes",
+        MatchOptions::default()
+            .tokenizer(Tokenizer::whitespace(WhitespaceOptions::default())),
+    )?,
+);
+let rating = Expr::col("rating").pdb_search(search::range(
+    BoundRange::int4(RangeLimit::Inclusive(4), RangeLimit::Inclusive(5))?,
+));
+let parsed = search::parse("description:shoes", ParseOptions::default())?;
+```
+
+`pdb.parse` defaults to strict parsing and a 512-character cap. Regex patterns are capped at 512 characters. `::pdb.boost` accepts finite factors in `-2048..=2048`. `pdb.exists()` requires the searched field to be indexed with `columnar=true`. Range helpers bind a validated `BoundRange` as text and cast it to an allowlisted range type. Date, timestamp, and decimal bounds are validated before SQL is built. Match, phrase, proximity, and synonym expand builders reject empty query text. Numeric membership uses `pdb.term_set`, not `===`. `range_expr` / `range_term_expr` remain available for a pre-typed range expression.
+
 Vendored ParadeDB API names live in `api.json5`.

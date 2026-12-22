@@ -3,11 +3,23 @@
 ## [0.1.0] - Unreleased
 
 ### Added
+- Phase 2 lexical query builders, modifiers, proximity, synonym expand, `BoundRange` helpers, and `Tokenizer::to_match_json`.
 - Initial `ValidationError`, all 13 ParadeDB tokenizers, token filters, field options, index DDL (`CREATE INDEX`, `DROP INDEX`, `ALTER INDEX`, `REINDEX`), extension DDL, and synonym table/index DDL.
 - Tokenizer-specific options, `pdb.alias` expression fields, 32-column index validation, and vector scalar-partition checks.
 - `partition_by` column lists, `VectorField::pgvector_col`, synonym table drop DDL, and `pg_search` version-floor helpers.
 
 ### Fixed
+- `RangeTermRelation` docs now match ParadeDB `Contains` / `Within` semantics.
+- `search::range` and `search::range_term` take `BoundRange` and emit typed range casts.
+- `expand_subquery` returns `PdbQuery` so it can be passed to `pdb_search`.
+- `table_search` renders schema-qualified table references.
+- Proximity term builders reject empty or whitespace-only terms.
+- Boost validation follows ParadeDB's `-2048..=2048` range.
+- Parse `max_length` cannot exceed 512; regex and expansion limits fail closed.
+- `pdb.range_term` renders the relation as an allowlisted SQL literal.
+- `pdb.more_like_this(document)` casts JSON as `text` and rejects `fields`.
+- `BoundRange` validates calendar dates, timestamps, decimal strings, and empty exclusive ranges.
+- Match, phrase, fuzzy-term, and `pdb.expand` builders reject empty query text.
 - `search_tokenizer` renders unquoted ParadeDB option arguments.
 - Partial-index `WHERE` rendering returns `ValidationError` when the predicate cannot be rendered.
 - `layer_sizes`, `background_layer_sizes`, and `mutable_segment_rows` reject invalid values.
