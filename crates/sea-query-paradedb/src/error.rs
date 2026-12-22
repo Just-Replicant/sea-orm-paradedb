@@ -44,8 +44,8 @@ pub enum ValidationError {
         max: usize,
     },
 
-    /// `regex_pattern` tokenizer received an empty regex pattern.
-    #[error("regex_pattern tokenizer requires a non-empty pattern")]
+    /// `regex_pattern` tokenizer or regex query received an empty regex pattern.
+    #[error("regex pattern must not be empty")]
     EmptyRegexPattern,
 
     /// Field alias failed the SQL identifier allowlist check.
@@ -167,4 +167,100 @@ pub enum ValidationError {
         /// Minimum supported version.
         floor: &'static str,
     },
+
+    /// A `pdb.parse` or `pdb.parse_with_field` query exceeded the configured length cap.
+    #[error("parse query length {len} exceeds maximum allowed length {max}")]
+    ParseQueryTooLong {
+        /// Length in Unicode scalar values (characters).
+        len: usize,
+        /// Maximum allowed length.
+        max: usize,
+    },
+
+    /// `ParseOptions.max_length` was zero or greater than [`crate::search::MAX_PARSE_QUERY_LEN`].
+    #[error("invalid parse max_length {0}: must be within 1..=512")]
+    InvalidParseMaxLength(usize),
+
+    /// A `pdb.parse` or `pdb.parse_with_field` query was empty or whitespace-only.
+    #[error("parse query must not be empty")]
+    EmptyParseQuery,
+
+    /// Fuzzy edit distance was outside ParadeDB's supported range `0..=2`.
+    #[error("invalid fuzzy edit distance {0}: must be within 0..=2")]
+    InvalidFuzzyDistance(u8),
+
+    /// `::pdb.boost(factor)` received a non-finite factor or a value outside `-2048..=2048`.
+    #[error("invalid boost factor {0}: must be finite and within -2048..=2048")]
+    InvalidBoostFactor(f32),
+
+    /// A regex query pattern exceeded [`crate::search::MAX_REGEX_PATTERN_LEN`].
+    #[error("regex pattern length {len} exceeds maximum allowed length {max}")]
+    RegexPatternTooLong {
+        /// Length in Unicode scalar values (characters).
+        len: usize,
+        /// Maximum allowed length.
+        max: usize,
+    },
+
+    /// `max_expansion` / `max_expansions` was zero.
+    #[error("invalid {option} {value}: must be >= 1")]
+    InvalidMaxExpansion {
+        /// Option name (`max_expansion` or `max_expansions`).
+        option: &'static str,
+        /// Rejected value.
+        value: u32,
+    },
+
+    /// A bound PostgreSQL range was inverted, empty, or used an unsupported value.
+    #[error("invalid PostgreSQL range: {0}")]
+    InvalidRange(String),
+
+    /// A lexical query string was empty or whitespace-only.
+    #[error("lexical query value must not be empty")]
+    EmptyQueryValue,
+
+    /// A token array for a match or phrase builder was empty.
+    #[error("{0} requires at least one token")]
+    EmptyTokenArray(&'static str),
+
+    /// `::pdb.const(score)` received a non-finite or negative score.
+    #[error("invalid const score {0}: must be finite and >= 0.0")]
+    InvalidConstScore(f32),
+
+    /// `pdb.prox_array` received no clauses.
+    #[error("pdb.prox_array requires at least one proximity clause")]
+    EmptyProximityArray,
+
+    /// `pdb.regex_phrase` received no regex patterns.
+    #[error("pdb.regex_phrase requires at least one regex pattern")]
+    EmptyRegexPhrase,
+
+    /// `pdb.phrase_prefix` received no terms.
+    #[error("pdb.phrase_prefix requires at least one term")]
+    EmptyPhrasePrefix,
+
+    /// `pdb.more_like_this` `fields` included a JSON field path, which ParadeDB rejects.
+    #[error(
+        "pdb.more_like_this does not support JSON field {0:?} in fields; pass a top-level indexed column or alias name"
+    )]
+    InvalidMoreLikeThisJsonField(String),
+
+    /// A `pdb.more_like_this` option failed validation.
+    #[error("invalid pdb.more_like_this option `{option}`: {reason}")]
+    InvalidMoreLikeThisOption {
+        /// Option name.
+        option: &'static str,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
+
+    /// `pdb.more_like_this` document must be a JSON object.
+    #[error("pdb.more_like_this document must be a JSON object")]
+    InvalidMoreLikeThisDocument,
+
+    /// `fields` was passed to the document form of `pdb.more_like_this`.
+    #[error(
+        "pdb.more_like_this(document) does not accept fields; put the field names in the JSON document keys"
+    )]
+    MoreLikeThisDocumentRejectsFields,
 }

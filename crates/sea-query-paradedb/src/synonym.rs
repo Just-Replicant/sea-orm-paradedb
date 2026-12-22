@@ -1,6 +1,8 @@
 //! ParadeDB synonym table and synonym index DDL builders (`pdb.synonym_rule`).
 
-use sea_query::{DynIden, IntoIden, IntoTableRef, TableRef};
+use sea_query::{
+    DynIden, Expr, IntoColumnRef, IntoIden, IntoTableRef, Query, QueryStatementBuilder, TableRef,
+};
 
 use crate::error::ValidationError;
 use crate::indexing::{quote_iden, quote_str_ident, render_table_ref};
@@ -203,4 +205,47 @@ impl SynonymIndexCreateStatement {
         sql.push(')');
         Ok(sql)
     }
+}
+
+/// ParadeDB synonym expansion function (`pdb.expand`).
+pub const FN_EXPAND: &str = "pdb.expand";
+
+/// Builds a ParadeDB synonym expansion subquery:
+/// `(SELECT pdb.expand($1, "rule") FROM "shop_synonyms")`.
+///
+/// Pass the returned [`crate::query::PdbQuery`] directly to `pdb_match_any`,
+/// `pdb_match_all`, `pdb_phrase`, or `pdb_search`.
+///
+/// ```
+/// use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+/// use sea_query_paradedb::expr::ParadeDbExpr;
+/// use sea_query_paradedb::synonym::expand_subquery;
+///
+/// let expanded = expand_subquery("sneakers", Alias::new("rule"), Alias::new("shop_synonyms")).unwrap();
+/// let (sql, _) = Query::select()
+///     .column(Alias::new("id"))
+///     .from(Alias::new("mock_items"))
+///     .and_where(Expr::col(Alias::new("description")).pdb_search(expanded))
+///     .build(PostgresQueryBuilder);
+/// assert_eq!(
+///     sql,
+///     r#"SELECT "id" FROM "mock_items" WHERE "description" @@@ (SELECT pdb.expand($1, "rule") FROM "shop_synonyms")"#
+/// );
+/// ```
+pub fn expand_subquery<C: IntoColumnRef, T: IntoTableRef>(
+    query: impl Into<String>,
+    rule_column: C,
+    table: T,
+) -> Result<crate::query::PdbQuery, ValidationError> {
+    let query = crate::search::require_query_text(query.into())?;
+    let expand_call = Expr::cust_with_exprs(
+        format!("{FN_EXPAND}($1, $2)"),
+        [Expr::val(query), Expr::col(rule_column)],
+    );
+    let mut select = Query::select();
+    select.expr(expand_call).from(table);
+    Ok(crate::query::PdbQuery::from_expr(Expr::SubQuery(
+        None,
+        Box::new(select.into_sub_query_statement()),
+    )))
 }

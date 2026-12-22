@@ -195,6 +195,21 @@ impl ChineseConvert {
             Self::S2twp => "s2twp",
         }
     }
+
+    /// Returns the `pdb.match` JSON keyword for this conversion mode.
+    ///
+    /// ParadeDB's JSON tokenizer parser expects the Rust variant names (`T2S`, `S2T`, ...).
+    #[must_use]
+    pub const fn as_match_json_str(self) -> &'static str {
+        match self {
+            Self::T2s => "T2S",
+            Self::S2t => "S2T",
+            Self::Tw2s => "TW2S",
+            Self::Tw2sp => "TW2SP",
+            Self::S2tw => "S2TW",
+            Self::S2twp => "S2TWP",
+        }
+    }
 }
 
 /// Per-field ParadeDB index options shared across all tokenizers.
@@ -219,6 +234,19 @@ pub struct FieldOptions {
 }
 
 impl FieldOptions {
+    /// Returns `true` if no per-field index option is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.k1.is_none()
+            && self.b.is_none()
+            && self.pnorms.is_none()
+            && self.bitmap_postings.is_none()
+            && self.record.is_none()
+            && self.columnar.is_none()
+            && self.alias.is_none()
+            && self.expand_dots.is_none()
+    }
+
     /// Validates all configured field options.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(k1) = self.k1
@@ -1216,6 +1244,206 @@ impl Tokenizer {
         }
         Ok(())
     }
+
+    /// Renders this tokenizer as ParadeDB `pdb.match(..., tokenizer => jsonb)` JSON.
+    ///
+    /// Uses ParadeDB's match JSON type names (`default` for `simple`, `keyword` for
+    /// `literal`, `regex` for `regex_pattern`, and `*_lindera` for Lindera). Index-time
+    /// field options such as `k1` and `alias` are rejected because they do not apply
+    /// at search time.
+    ///
+    /// ```
+    /// use sea_query_paradedb::tokenizer::{Tokenizer, WhitespaceOptions};
+    ///
+    /// let json = Tokenizer::whitespace(WhitespaceOptions::default())
+    ///     .to_match_json()
+    ///     .unwrap();
+    /// assert_eq!(json["type"], "whitespace");
+    /// ```
+    pub fn to_match_json(&self) -> Result<serde_json::Value, ValidationError> {
+        self.validate()?;
+        let mut obj = serde_json::Map::new();
+        match self {
+            Self::Simple(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "default".into());
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::Icu(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "icu".into());
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::LiteralNormalized(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "literal_normalized".into());
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::SourceCode(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "source_code".into());
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::Whitespace(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "whitespace".into());
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::UnicodeWords(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "unicode_words".into());
+                obj.insert(
+                    "remove_emojis".into(),
+                    opts.remove_emojis.unwrap_or(false).into(),
+                );
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::ChineseCompatible(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "chinese_compatible".into());
+                if let Some(mode) = opts.chinese_convert {
+                    obj.insert("chinese_convert".into(), mode.as_match_json_str().into());
+                }
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::Literal(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "keyword".into());
+            }
+            Self::Jieba(opts) => {
+                reject_match_field_options(&opts.field)?;
+                obj.insert("type".into(), "jieba".into());
+                if let Some(mode) = opts.chinese_convert {
+                    obj.insert("chinese_convert".into(), mode.as_match_json_str().into());
+                }
+                if let Some(search_mode) = opts.search_mode {
+                    obj.insert("search_mode".into(), search_mode.into());
+                }
+                push_filters_json(&mut obj, &opts.filters)?;
+            }
+            Self::Lindera { language, options } => {
+                reject_match_field_options(&options.field)?;
+                if options.keep_whitespace.is_some()
+                    || options.nfkc.is_some()
+                    || options.reading_form.is_some()
+                {
+                    return Err(ValidationError::InvalidOptionValue {
+                        option: "lindera",
+                        value: language.as_str().to_string(),
+                        reason: "pdb.match JSON cannot express keep_whitespace, nfkc, or reading_form; use a search-time tokenizer cast instead",
+                    });
+                }
+                let ty = match language {
+                    LinderaLanguage::Chinese => "chinese_lindera",
+                    LinderaLanguage::Japanese => "japanese_lindera",
+                    LinderaLanguage::Korean => "korean_lindera",
+                };
+                obj.insert("type".into(), ty.into());
+                push_filters_json(&mut obj, &options.filters)?;
+            }
+            Self::Ngram { min, max, options } => {
+                reject_match_field_options(&options.field)?;
+                obj.insert("type".into(), "ngram".into());
+                obj.insert("min_gram".into(), (*min as u64).into());
+                obj.insert("max_gram".into(), (*max as u64).into());
+                obj.insert(
+                    "prefix_only".into(),
+                    options.prefix_only.unwrap_or(false).into(),
+                );
+                if let Some(positions) = options.positions {
+                    obj.insert("positions".into(), positions.into());
+                }
+                push_filters_json(&mut obj, &options.filters)?;
+            }
+            Self::EdgeNgram { min, max, options } => {
+                reject_match_field_options(&options.field)?;
+                obj.insert("type".into(), "edge_ngram".into());
+                obj.insert("min_gram".into(), (*min as u64).into());
+                obj.insert("max_gram".into(), (*max as u64).into());
+                if let Some(ref chars) = options.token_chars {
+                    obj.insert(
+                        "token_chars".into(),
+                        chars
+                            .iter()
+                            .map(|c| serde_json::Value::String(c.as_str().to_string()))
+                            .collect(),
+                    );
+                }
+                push_filters_json(&mut obj, &options.filters)?;
+            }
+            Self::RegexPattern { pattern, options } => {
+                reject_match_field_options(&options.field)?;
+                obj.insert("type".into(), "regex".into());
+                obj.insert("pattern".into(), pattern.clone().into());
+                push_filters_json(&mut obj, &options.filters)?;
+            }
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+fn reject_match_field_options(field: &FieldOptions) -> Result<(), ValidationError> {
+    if field.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidOptionValue {
+            option: "match_tokenizer",
+            value: "field options".to_string(),
+            reason: "index field options cannot be used in pdb.match tokenizer JSON",
+        })
+    }
+}
+
+fn capitalize_language(lang: &str) -> String {
+    let lower = lang.to_ascii_lowercase();
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn push_filters_json(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    filters: &TokenFilters,
+) -> Result<(), ValidationError> {
+    filters.validate()?;
+    if let Some(lowercase) = filters.lowercase {
+        obj.insert("lowercase".into(), lowercase.into());
+    }
+    if let Some(ref stemmer) = filters.stemmer {
+        obj.insert("stemmer".into(), capitalize_language(stemmer).into());
+    }
+    if let Some(ascii_folding) = filters.ascii_folding {
+        obj.insert("ascii_folding".into(), ascii_folding.into());
+    }
+    if let Some(ref stopwords) = filters.stopwords {
+        let langs = stopwords
+            .iter()
+            .map(|lang| canonicalize_stopword_language(lang))
+            .collect::<Result<Vec<_>, _>>()?;
+        obj.insert(
+            "stopwords_language".into(),
+            langs
+                .into_iter()
+                .map(serde_json::Value::String)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    if let Some(alpha_num_only) = filters.alphanumeric_only {
+        obj.insert("alpha_num_only".into(), alpha_num_only.into());
+    }
+    if let Some(remove_short) = filters.remove_short {
+        obj.insert("remove_short".into(), (remove_short as u64).into());
+    }
+    if let Some(remove_long) = filters.remove_long {
+        obj.insert("remove_long".into(), (remove_long as u64).into());
+    }
+    if let Some(trim) = filters.trim {
+        obj.insert("trim".into(), trim.into());
+    }
+    Ok(())
 }
 
 /// Validates a SQL identifier used as a ParadeDB field alias.
