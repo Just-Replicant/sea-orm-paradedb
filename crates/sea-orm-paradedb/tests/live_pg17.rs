@@ -42,6 +42,7 @@ enum MockItems {
     Tags,
     Embedding,
     TenantId,
+    WeightRange,
 }
 
 fn test_url() -> String {
@@ -474,4 +475,428 @@ async fn live_pg17_pg_search_meets_floor() {
         "expected pg_search >= {MIN_PG_SEARCH_VERSION}, got {version}"
     );
     ensure_pg_search_ready(&db).await.unwrap();
+}
+
+async fn reset_phase2_table(db: &sea_orm::DatabaseConnection, table: &str) {
+    db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "CREATE TABLE {table} (
+            id SERIAL PRIMARY KEY,
+            description TEXT,
+            category VARCHAR(255),
+            rating INTEGER,
+            weight_range int4range
+        )"
+    ))
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO {table} (description, category, rating, weight_range) VALUES
+            ('Sleek running shoes for trails', 'footwear', 5, '[8,12]'),
+            ('Waterproof hiking boots', 'footwear', 4, '[10,14]'),
+            ('Lightweight cotton t-shirt', 'apparel', 3, '[1,2]')"
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a live ParadeDB instance (set PARADEDB_TEST_URL)"]
+async fn live_pg17_phase2_lexical_search_roundtrip() {
+    use sea_orm::sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use sea_orm_paradedb::prelude::*;
+    use sea_orm_paradedb::tokenizer::UnicodeWordsOptions;
+
+    let db = connect().await;
+    let manager = SchemaManager::new(&db);
+    let table = "phase2_search_items";
+    let syn_table = "phase2_synonyms";
+    prepare(&db).await;
+
+    manager
+        .drop_paradedb_index("phase2_search_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_paradedb_index("phase2_syn_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_paradedb_index("phase2_syn_en_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_synonym_table(SynonymTableDropStatement::new(syn_table).if_exists())
+        .await
+        .unwrap();
+    reset_phase2_table(&db, table).await;
+
+    let idx =
+        ParadeDbIndex::create("phase2_search_idx")
+            .on(table)
+            .key(MockItems::Id)
+            .field(ParadeDbField::col(MockItems::Description).with_tokenizer(
+                Tokenizer::unicode_words(UnicodeWordsOptions::default().columnar(true)),
+            ))
+            .field(
+                ParadeDbField::col(MockItems::Description).with_tokenizer(Tokenizer::simple(
+                    SimpleOptions::default()
+                        .stemmer("english")
+                        .alias("description_en"),
+                )),
+            )
+            .field(
+                ParadeDbField::col(MockItems::Category)
+                    .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
+            )
+            .field(ParadeDbField::col(MockItems::Rating))
+            .field(ParadeDbField::col(MockItems::WeightRange));
+    manager.create_paradedb_index(idx).await.unwrap();
+    assert_index_ready(&db, "phase2_search_idx").await;
+
+    manager
+        .create_synonym_table(SynonymTableCreateStatement::new(syn_table).if_not_exists())
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO {syn_table} (rule) VALUES ('sneakers => running shoes')"
+    ))
+    .await
+    .unwrap();
+    manager
+        .create_synonym_index(SynonymIndexCreateStatement::new(
+            "phase2_syn_idx",
+            syn_table,
+        ))
+        .await
+        .unwrap();
+    manager
+        .create_synonym_index(
+            SynonymIndexCreateStatement::new("phase2_syn_en_idx", syn_table).with_tokenizer(
+                Tokenizer::simple(SimpleOptions::default().stemmer("english")),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let count_for = |cond: Expr| {
+        let (sql, vals) = Query::select()
+            .expr(Expr::cust("count(*)::bigint"))
+            .from(Alias::new(table))
+            .and_where(cond)
+            .build(PostgresQueryBuilder);
+        Statement::from_sql_and_values(DbBackend::Postgres, sql, vals)
+    };
+
+    let queries = vec![
+        (
+            Expr::col(MockItems::Description).pdb_match_any("running shoes"),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_alias("description_en")
+                .unwrap()
+                .pdb_match_any(fuzzy("runing", 2).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Category).pdb_term_set(Vec::<String>::new()),
+            0_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(
+                ProximityExpr::term("sleek")
+                    .unwrap()
+                    .within_ordered(1, ProximityExpr::term("shoes").unwrap()),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(parse("description:running", ParseOptions::default()).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(regex("run.*").unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_phrase("running shoes"),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(phrase_prefix(["running", "sh"], Some(50)).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(
+                match_query(
+                    "running shoes",
+                    MatchOptions::default()
+                        .tokenizer(Tokenizer::whitespace(WhitespaceOptions::default()))
+                        .conjunction_mode(true),
+                )
+                .unwrap(),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Rating).pdb_search(range(
+                BoundRange::int4(RangeLimit::Inclusive(5), RangeLimit::Inclusive(5)).unwrap(),
+            )),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::WeightRange).pdb_search(range_term(
+                BoundRange::int4(RangeLimit::Exclusive(10), RangeLimit::Inclusive(12)).unwrap(),
+                RangeTermRelation::Intersects,
+            )),
+            2_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(exists()),
+            3_i64,
+        ),
+        (
+            Expr::col(MockItems::Id)
+                .pdb_more_like_this_id(
+                    1_i32,
+                    MoreLikeThisOptions::default().fields(["description"]),
+                )
+                .unwrap(),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Id)
+                .pdb_more_like_this_doc(
+                    &serde_json::json!({"description": "running shoes"}),
+                    MoreLikeThisOptions::default(),
+                )
+                .unwrap(),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_match_any(
+                expand_subquery("sneakers", Alias::new("rule"), Alias::new(syn_table)).unwrap(),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_phrase(
+                expand_subquery("sneakers", Alias::new("rule"), Alias::new(syn_table)).unwrap(),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_alias("description_en")
+                .unwrap()
+                .pdb_match_any(
+                    expand_subquery("sneakers", Alias::new("rule"), Alias::new(syn_table)).unwrap(),
+                ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(parse_with_field("sneakers", ParseOptions::default()).unwrap()),
+            0_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(parse_with_field("running", ParseOptions::default()).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_match_all("running shoes"),
+            1_i64,
+        ),
+        (Expr::col(MockItems::Category).pdb_term("footwear"), 2_i64),
+        (
+            table_search(
+                Alias::new(table),
+                parse("description:running", ParseOptions::default()).unwrap(),
+            ),
+            1_i64,
+        ),
+        (Expr::col(MockItems::Id).pdb_search(all()), 3_i64),
+        (Expr::col(MockItems::Id).pdb_search(empty()), 0_i64),
+        (
+            Expr::col(MockItems::WeightRange).pdb_search(range_term_value(11_i32)),
+            2_i64,
+        ),
+        (
+            Expr::col(MockItems::WeightRange).pdb_search(range_term(
+                BoundRange::int4(RangeLimit::Inclusive(7), RangeLimit::Inclusive(13)).unwrap(),
+                RangeTermRelation::Contains,
+            )),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(
+                regex_phrase(["run.*", "shoes"], RegexPhraseOptions::default()).unwrap(),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(fuzzy_term("shoes", FuzzyTermOptions::default().distance(1)).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(phrase("running shoes", Some(0)).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(
+                ProximityExpr::term("sleek")
+                    .unwrap()
+                    .within(1, ProximityExpr::term("shoes").unwrap()),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_alias("description_en")
+                .unwrap()
+                .pdb_search(
+                    match_query(
+                        "running shoes",
+                        MatchOptions::default().tokenizer(Tokenizer::simple(
+                            SimpleOptions::default().stemmer("english"),
+                        )),
+                    )
+                    .unwrap(),
+                ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_match_any(boost("running shoes", 0.0).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::WeightRange).pdb_search(range_term(
+                BoundRange::int4(RangeLimit::Inclusive(7), RangeLimit::Inclusive(13)).unwrap(),
+                RangeTermRelation::Within,
+            )),
+            0_i64,
+        ),
+        (
+            Expr::col(MockItems::WeightRange).pdb_search(range_term(
+                BoundRange::int4(RangeLimit::Inclusive(11), RangeLimit::Inclusive(11)).unwrap(),
+                RangeTermRelation::Within,
+            )),
+            2_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(phrase("shoes running", Some(2)).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_match_any(
+                tokenize(
+                    "running shoes",
+                    &Tokenizer::whitespace(WhitespaceOptions::default()),
+                )
+                .unwrap(),
+            ),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(prox_not(
+                ProximityExpr::term("shoes").unwrap(),
+                ProximityExpr::term("hiking").unwrap(),
+                Some(0),
+                None,
+            )),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(
+                expand_subquery("sneakers", Alias::new("rule"), Alias::new(syn_table)).unwrap(),
+            ),
+            1_i64,
+        ),
+        (Expr::col(MockItems::Rating).pdb_term_set([5_i32, 4]), 2_i64),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(phrase_array(["running", "shoes"]).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(match_disjunction("running shoes").unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description).pdb_search(term("footwear")),
+            0_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_match_any(const_score("running shoes", 1.0).unwrap()),
+            1_i64,
+        ),
+        (
+            Expr::col(MockItems::Description)
+                .pdb_search(match_conjunction("running shoes").unwrap()),
+            1_i64,
+        ),
+    ];
+
+    for (idx, (cond, expected)) in queries.into_iter().enumerate() {
+        let stmt = count_for(cond);
+        let row = db
+            .query_one_raw(stmt)
+            .await
+            .unwrap_or_else(|err| panic!("phase2 query {idx} failed: {err}"))
+            .unwrap();
+        let cnt: i64 = row.try_get_by_index(0).unwrap();
+        assert_eq!(cnt, expected, "phase2 query {idx}");
+    }
+
+    let (explain_sql, explain_vals) = Query::select()
+        .column(MockItems::Id)
+        .from(Alias::new(table))
+        .and_where(Expr::col(MockItems::Description).pdb_match_any("running shoes"))
+        .build(PostgresQueryBuilder);
+    let explain_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!("EXPLAIN {explain_sql}"),
+        explain_vals,
+    );
+    let plan_rows = db.query_all_raw(explain_stmt).await.unwrap();
+    let plan = plan_rows
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("Custom Scan") && plan.contains("ParadeDB"),
+        "expected Custom Scan (ParadeDB Base Scan) in EXPLAIN plan, got:\n{plan}"
+    );
+
+    manager
+        .drop_paradedb_index("phase2_search_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_paradedb_index("phase2_syn_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_paradedb_index("phase2_syn_en_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_synonym_table(SynonymTableDropStatement::new(syn_table).if_exists())
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+        .await
+        .unwrap();
 }
