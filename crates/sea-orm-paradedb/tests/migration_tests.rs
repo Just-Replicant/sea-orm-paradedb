@@ -1,13 +1,15 @@
 #![cfg(feature = "migration")]
 
-use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+use sea_orm::{DbBackend, DbErr, MockDatabase, MockExecResult};
 use sea_orm_migration::prelude::*;
 use sea_orm_paradedb::indexing::{ParadeDbField, ParadeDbIndex, VectorField, VectorMetric};
 use sea_orm_paradedb::migration::{
     ParadeDbSchemaManagerExt, create_index_concurrently, drop_index_concurrently,
     reindex_concurrently,
 };
-use sea_orm_paradedb::synonym::{SynonymIndexCreateStatement, SynonymTableCreateStatement};
+use sea_orm_paradedb::synonym::{
+    SynonymIndexCreateStatement, SynonymTableCreateStatement, SynonymTableDropStatement,
+};
 use sea_orm_paradedb::tokenizer::{LiteralOptions, SimpleOptions, Tokenizer, UnicodeWordsOptions};
 
 #[derive(DeriveIden)]
@@ -62,6 +64,7 @@ impl MigrationTrait for ConcurrentRebuildMigration {
 async fn schema_manager_executes_extension_index_alter_reindex_and_synonyms() {
     let db = MockDatabase::new(DbBackend::Postgres)
         .append_exec_results([
+            ok_exec(),
             ok_exec(),
             ok_exec(),
             ok_exec(),
@@ -132,6 +135,10 @@ async fn schema_manager_executes_extension_index_alter_reindex_and_synonyms() {
         )
         .await
         .unwrap();
+    manager
+        .drop_synonym_table(SynonymTableDropStatement::new(Alias::new("shop_synonyms")).if_exists())
+        .await
+        .unwrap();
 
     let log = db.into_transaction_log();
     let sqls: Vec<String> = log
@@ -139,7 +146,7 @@ async fn schema_manager_executes_extension_index_alter_reindex_and_synonyms() {
         .flat_map(|t| t.statements().iter().map(|s| s.sql.clone()))
         .collect();
 
-    assert_eq!(sqls.len(), 7);
+    assert_eq!(sqls.len(), 8);
     assert_eq!(sqls[0], "CREATE EXTENSION IF NOT EXISTS pg_search");
     assert!(
         sqls[1].starts_with(
@@ -157,6 +164,63 @@ async fn schema_manager_executes_extension_index_alter_reindex_and_synonyms() {
         sqls[6],
         r#"CREATE INDEX "shop_synonyms_idx" ON "shop_synonyms" USING paradedb (("rule"::pdb.simple('stemmer=english')))"#
     );
+    assert_eq!(sqls[7], r#"DROP TABLE IF EXISTS "shop_synonyms""#);
+}
+
+#[tokio::test]
+async fn scalar_partition_sets_and_resets_vector_guc() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_results([ok_exec(), ok_exec(), ok_exec()])
+        .into_connection();
+    let manager = SchemaManager::new(&db);
+
+    let idx = ParadeDbIndex::create("tenant_vec_idx")
+        .on(MockItems::Table)
+        .key(MockItems::Id)
+        .field(ParadeDbField::col(MockItems::Description))
+        .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
+        .partition_by([MockItems::Rating])
+        .allow_scalar_partition();
+    manager.create_paradedb_index(idx).await.unwrap();
+
+    let log = db.into_transaction_log();
+    let sqls: Vec<String> = log
+        .iter()
+        .flat_map(|t| t.statements().iter().map(|s| s.sql.clone()))
+        .collect();
+    assert_eq!(sqls.len(), 3);
+    assert_eq!(sqls[0], "SET paradedb.vector_allow_scalar_partition = on");
+    assert!(sqls[1].contains("partition_by = 'rating'"));
+    assert_eq!(sqls[2], "RESET paradedb.vector_allow_scalar_partition");
+}
+
+#[tokio::test]
+async fn scalar_partition_resets_vector_guc_when_create_fails() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_results([ok_exec()])
+        .append_exec_errors([DbErr::Custom("create failed".into())])
+        .append_exec_results([ok_exec()])
+        .into_connection();
+    let manager = SchemaManager::new(&db);
+
+    let idx = ParadeDbIndex::create("tenant_vec_idx")
+        .on(MockItems::Table)
+        .key(MockItems::Id)
+        .field(ParadeDbField::col(MockItems::Description))
+        .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
+        .partition_by([MockItems::Rating])
+        .allow_scalar_partition();
+    let err = manager.create_paradedb_index(idx).await.unwrap_err();
+    assert!(err.to_string().contains("create failed"));
+
+    let log = db.into_transaction_log();
+    let sqls: Vec<String> = log
+        .iter()
+        .flat_map(|t| t.statements().iter().map(|s| s.sql.clone()))
+        .collect();
+    assert_eq!(sqls[0], "SET paradedb.vector_allow_scalar_partition = on");
+    assert!(sqls[1].contains("CREATE INDEX"));
+    assert_eq!(sqls[2], "RESET paradedb.vector_allow_scalar_partition");
 }
 
 #[tokio::test]
