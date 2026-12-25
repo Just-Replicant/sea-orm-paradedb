@@ -900,3 +900,289 @@ async fn live_pg17_phase2_lexical_search_roundtrip() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a live ParadeDB instance (set PARADEDB_TEST_URL)"]
+async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
+    use sea_orm::DbBackend;
+    use sea_orm::sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+    use sea_orm_paradedb::diagnostics::{
+        self, ExplainOptions, VerifyAllIndexesOptions, VerifyIndexOptions,
+    };
+    use sea_orm_paradedb::prelude::*;
+    use sea_orm_paradedb::search;
+
+    let db = connect().await;
+    let version = prepare(&db).await;
+    let manager = SchemaManager::new(&db);
+    let table = "phase3_search_items";
+    let idx_name = "phase3_search_idx";
+    reset_items_table(&db, table).await;
+
+    let idx = ParadeDbIndex::create(idx_name)
+        .on(table)
+        .key(MockItems::Id)
+        .field(
+            ParadeDbField::col(MockItems::Description).with_tokenizer(Tokenizer::simple(
+                SimpleOptions::default().stemmer("english"),
+            )),
+        )
+        .field(
+            ParadeDbField::col(MockItems::Category)
+                .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
+        )
+        .field(ParadeDbField::col(MockItems::Rating));
+    manager.create_paradedb_index(idx).await.unwrap();
+    assert_index_ready(&db, idx_name).await;
+
+    // Score, explain_score, snippet, snippets, snippet_positions
+    let score_expr = search::score(MockItems::Id);
+    let explain_expr = search::explain_score(MockItems::Id);
+    let snip_expr = search::snippet(
+        MockItems::Description,
+        SnippetOptions::default()
+            .start_tag("<mark>")
+            .end_tag("</mark>")
+            .max_num_chars(120),
+    )
+    .unwrap();
+    let snips_expr = search::snippets(
+        MockItems::Description,
+        SnippetsOptions::default()
+            .start_tag("<mark>")
+            .end_tag("</mark>")
+            .limit(2)
+            .offset(0)
+            .sort_by(SnippetSortBy::Position),
+    )
+    .unwrap();
+    let pos_expr = search::snippet_positions_json_expr(
+        Expr::col(MockItems::Description),
+        SnippetPositionsOptions::default().limit(2).offset(0),
+    )
+    .unwrap();
+
+    let (sql, vals) = Query::select()
+        .column(MockItems::Id)
+        .expr_as(score_expr.clone(), "score")
+        .expr_as(explain_expr, "explain")
+        .expr_as(snip_expr, "snippet")
+        .expr_as(snips_expr, "snippets")
+        .expr_as(pos_expr, "positions")
+        .from(Alias::new(table))
+        .and_where(Expr::col(MockItems::Description).pdb_match_any("running shoes"))
+        .order_by_expr(score_expr, sea_query::Order::Desc)
+        .order_by(MockItems::Id, sea_query::Order::Asc)
+        .limit(5)
+        .build(PostgresQueryBuilder);
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, vals);
+
+    let plan = diagnostics::explain_with(
+        &db,
+        stmt.clone(),
+        ExplainOptions::default().analyze(true).verbose(true),
+    )
+    .await
+    .unwrap();
+    assert!(
+        plan.uses_paradedb_scan(),
+        "expected ParadeDB Custom Scan, got:\n{}",
+        plan.text()
+    );
+    assert!(
+        plan.scores_enabled(),
+        "expected Scores: true on the ParadeDB scan, got:\n{}",
+        plan.text()
+    );
+    assert!(
+        plan.uses_top_k(),
+        "expected Top-K pushdown, got:\n{}",
+        plan.text()
+    );
+
+    let rows = db.query_all_raw(stmt).await.unwrap();
+    assert!(!rows.is_empty());
+    let top_score: f32 = rows[0].try_get("", "score").unwrap();
+    assert!(top_score > 0.0);
+    let top_snippet: String = rows[0].try_get("", "snippet").unwrap();
+    assert!(top_snippet.contains("<mark>"));
+    let snippets: Vec<String> = rows[0].try_get("", "snippets").unwrap();
+    assert!(!snippets.is_empty());
+    assert!(snippets.iter().any(|snippet| snippet.contains("<mark>")));
+    let positions_json: serde_json::Value = rows[0].try_get("", "positions").unwrap();
+    let positions = search::decode_snippet_positions(&positions_json).unwrap();
+    assert!(!positions.is_empty());
+
+    live_phase3_select_ext_roundtrip(&db, table).await;
+
+    if !pg_search_version_meets_floor(&version) {
+        eprintln!(
+            "skipping pdb.* diagnostics live checks: pg_search {version} is below {MIN_PG_SEARCH_VERSION}"
+        );
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+            .await
+            .unwrap();
+        return;
+    }
+
+    // Diagnostics roundtrip
+    let ver = diagnostics::version_info(&db).await.unwrap();
+    assert!(!ver.version.is_empty());
+    let idxs = diagnostics::indexes(&db).await.unwrap();
+    assert!(idxs.iter().any(|i| i.indexname == idx_name));
+    let schema_rows = diagnostics::schema(&db, idx_name).await.unwrap();
+    assert!(!schema_rows.is_empty());
+    let fields_json = diagnostics::index_fields(&db, idx_name).await.unwrap();
+    assert!(fields_json.is_object() || fields_json.is_array());
+    let segs = diagnostics::index_segments(&db, idx_name).await.unwrap();
+    assert!(!segs.is_empty());
+    let info = diagnostics::index_info(&db, idx_name, Some(false))
+        .await
+        .unwrap();
+    assert!(!info.is_empty());
+    let _ = diagnostics::index_created_at(&db, idx_name).await.unwrap();
+    let _ = diagnostics::index_created_by(&db, idx_name).await.unwrap();
+    let checks = diagnostics::verify_index(&db, idx_name, VerifyIndexOptions::default())
+        .await
+        .unwrap();
+    assert!(checks.iter().all(|c| c.passed));
+    let all_checks = diagnostics::verify_all_indexes(
+        &db,
+        VerifyAllIndexesOptions::default().index_pattern("phase3_%"),
+    )
+    .await
+    .unwrap();
+    assert!(all_checks.iter().all(|c| c.passed));
+    let _ = diagnostics::merge_info(&db, idx_name).await.unwrap();
+    let _ = diagnostics::vacuum_info(&db, idx_name).await.unwrap();
+    let _ = diagnostics::layer_sizes(&db, idx_name).await.unwrap();
+    let _ = diagnostics::background_layer_sizes(&db, idx_name)
+        .await
+        .unwrap();
+    let _ = diagnostics::combined_layer_sizes(&db, idx_name)
+        .await
+        .unwrap();
+    let storage = diagnostics::storage_info(&db, idx_name).await.unwrap();
+    assert!(!storage.is_empty());
+    let _ = diagnostics::page_info(&db, idx_name, storage[0].block)
+        .await
+        .unwrap();
+    let _ = diagnostics::find_ctid(&db, idx_name, "(0,1)")
+        .await
+        .unwrap();
+    let _ = diagnostics::merge_lock_garbage_collect(&db, idx_name)
+        .await
+        .unwrap();
+    let _ = diagnostics::index_layer_info(&db).await.unwrap();
+
+    db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+        .await
+        .unwrap();
+}
+
+mod phase3_items {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "phase3_search_items")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub description: String,
+        pub category: String,
+        pub rating: i32,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct Phase3Hit {
+    id: i32,
+    description: String,
+    score: f32,
+    snippet: String,
+    snippets: Vec<String>,
+    positions: serde_json::Value,
+}
+
+async fn live_phase3_select_ext_roundtrip(db: &sea_orm::DatabaseConnection, table: &str) {
+    use sea_orm::{DbBackend, EntityTrait, QueryFilter, QuerySelect, QueryTrait};
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
+    use sea_orm_paradedb::prelude::*;
+
+    assert_eq!(table, "phase3_search_items");
+
+    let select = phase3_items::Entity::find()
+        .select_only()
+        .column(phase3_items::Column::Id)
+        .column(phase3_items::Column::Description)
+        .filter(phase3_items::Column::Description.pdb_match_any("running shoes"))
+        .pdb_select_score(phase3_items::Column::Id, "score")
+        .unwrap()
+        .pdb_snippet_as(
+            phase3_items::Column::Description,
+            "snippet",
+            SnippetOptions::default()
+                .start_tag("<mark>")
+                .end_tag("</mark>")
+                .max_num_chars(120),
+        )
+        .unwrap()
+        .pdb_snippets_as(
+            phase3_items::Column::Description,
+            "snippets",
+            SnippetsOptions::default()
+                .start_tag("<mark>")
+                .end_tag("</mark>")
+                .limit(2)
+                .offset(0)
+                .sort_by(SnippetSortBy::Position),
+        )
+        .unwrap()
+        .pdb_snippet_positions_json_as(
+            phase3_items::Column::Description,
+            "positions",
+            SnippetPositionsOptions::default().limit(2).offset(0),
+        )
+        .unwrap()
+        .pdb_order_by_score_desc_with_tiebreak(phase3_items::Column::Id, phase3_items::Column::Id)
+        .unwrap()
+        .pdb_limit(5)
+        .unwrap();
+
+    let stmt = select.clone().build(DbBackend::Postgres);
+    let plan = diagnostics::explain_with(
+        db,
+        stmt,
+        ExplainOptions::default().analyze(true).verbose(true),
+    )
+    .await
+    .unwrap();
+    assert!(
+        plan.uses_paradedb_scan(),
+        "expected ParadeDB Custom Scan from ParadeDbSelectExt, got:\n{}",
+        plan.text()
+    );
+    assert!(
+        plan.scores_enabled(),
+        "expected Scores: true from ParadeDbSelectExt, got:\n{}",
+        plan.text()
+    );
+
+    let hits = select
+        .pdb_into_model_checked::<_, Phase3Hit>(db)
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].score > 0.0);
+    assert!(hits[0].snippet.contains("<mark>"));
+    assert!(!hits[0].snippets.is_empty());
+    let positions = decode_snippet_positions(&hits[0].positions).unwrap();
+    assert!(!positions.is_empty());
+    assert!(hits[0].id > 0);
+    assert!(!hits[0].description.is_empty());
+}
