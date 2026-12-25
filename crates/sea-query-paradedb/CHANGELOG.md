@@ -3,12 +3,16 @@
 ## [0.1.0] - Unreleased
 
 ### Added
+- Phase 3 scoring, snippet, and diagnostics SQL builders, select validators, and snippet-position JSON decoding.
 - Phase 2 lexical query builders, modifiers, proximity, synonym expand, `BoundRange` helpers, and `Tokenizer::to_match_json`.
 - Initial `ValidationError`, all 13 ParadeDB tokenizers, token filters, field options, index DDL (`CREATE INDEX`, `DROP INDEX`, `ALTER INDEX`, `REINDEX`), extension DDL, and synonym table/index DDL.
 - Tokenizer-specific options, `pdb.alias` expression fields, 32-column index validation, and vector scalar-partition checks.
 - `partition_by` column lists, `VectorField::pgvector_col`, synonym table drop DDL, and `pg_search` version-floor helpers.
 
 ### Fixed
+- Fuzzy highlighting detection inspects only `pdb.parse` / `pdb.parse_with_field` arguments, ignores SQL comments, and treats phrase slop as non-fuzzy.
+- `EXPLAIN` SQL rejects `BUFFERS` without `ANALYZE`, already-explained statements, and multi-statement input.
+- Layer-size queries return JSON so callers can decode `numeric[]` without driver-specific array types.
 - `RangeTermRelation` docs now match ParadeDB `Contains` / `Within` semantics.
 - `search::range` and `search::range_term` take `BoundRange` and emit typed range casts.
 - `expand_subquery` returns `PdbQuery` so it can be passed to `pdb_search`.

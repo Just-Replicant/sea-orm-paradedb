@@ -48,6 +48,25 @@ Use `VectorField::col` for native `pdb.vector(N)` columns (`pdb.vector_*_ops`) a
 
 `build_sql` returns [`ValidationError`](https://docs.rs/sea-query-paradedb/latest/sea_query_paradedb/enum.ValidationError.html) for invalid tokenizers, BM25 parameters, vector options, layer sizes, and partial-index predicates.
 
+## Scoring, snippets, and diagnostics
+
+```rust
+use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
+use sea_query_paradedb::expr::ParadeDbExpr;
+use sea_query_paradedb::search::{self, SnippetOptions};
+
+let snippet = search::snippet("description", SnippetOptions::default().max_num_chars(120))?;
+let (sql, _) = Query::select()
+    .expr_as(search::score("id"), "score")
+    .expr_as(snippet, "snippet")
+    .from("mock_items")
+    .and_where(Expr::col("description").pdb_match_any("shoes"))
+    .limit(5)
+    .build(PostgresQueryBuilder);
+```
+
+Snippet `"limit"` and `"offset"` are quoted identifiers. `validate_select_for_snippet` rejects fuzzy queries, including bound `pdb.parse` / `pdb.parse_with_field` text such as `shose~2`. Fuzzy detection inspects only those parse arguments, so a `~` in a snippet tag or another bound string does not reject highlighting. SQL comments are ignored when scanning for operators and `LIMIT`. `validate_select_limit` requires a top-level `LIMIT` for scored or highlighted queries, including a selected `pdb.score` without `ORDER BY`. Diagnostic SQL builders live in `sea_query_paradedb::diagnostics`. `EXPLAIN (BUFFERS)` requires `ANALYZE` on PostgreSQL 15–17.
+
 ## Lexical search
 
 ```rust
