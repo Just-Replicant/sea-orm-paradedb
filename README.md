@@ -8,7 +8,32 @@ This workspace publishes three crates:
 | --- | --- |
 | [`sea-query-paradedb`](crates/sea-query-paradedb) | Tokenizers, index DDL, and synonym DDL with no async runtime |
 | [`sea-orm-paradedb`](crates/sea-orm-paradedb) | SeaORM 2.0 facade and migration helpers |
-| [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | Derive macros for later search-result mapping |
+| [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | `#[derive(ParadeDbSearchResult)]` for score and snippet result mapping |
+
+## Phase 3 surface
+
+- `pdb.score`, `pdb.explain_score`, and highlighting through `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`
+- Quoted `"limit"` / `"offset"` snippet options, fuzzy-highlighting rejection, and Top-K `LIMIT` checks
+- `ParadeDbSelectExt` score order, snippet projection, `pdb_limit`, and checked fetch helpers
+- `diagnostics::explain` plus the `pdb.*` index, verify, vector, merge, and version helpers
+- BM25 scores use corpus statistics from every indexed row, including rows hidden by RLS and dead rows until `VACUUM`
+
+```rust
+use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
+use sea_orm_paradedb::expr::ParadeDbExpr;
+use sea_orm_paradedb::search::{self, SnippetOptions};
+
+let snippet = search::snippet("description", SnippetOptions::default().max_num_chars(120))?;
+let (sql, _) = Query::select()
+    .expr_as(search::score("id"), "score")
+    .expr_as(snippet, "snippet")
+    .from("mock_items")
+    .and_where(Expr::col("description").pdb_match_any("running shoes"))
+    .limit(10)
+    .build(PostgresQueryBuilder);
+```
+
+Highlighting requires a ParadeDB predicate, rejects fuzzy queries (including `pdb.parse("shose~2")`), and needs a top-level `LIMIT`. Selecting `pdb.score` without `ORDER BY pdb.score(...)` still requires `LIMIT`. Fetch scored or highlighted SeaORM queries with `pdb_all_checked`, `pdb_into_model_checked`, or `pdb_checked`. `pdb_project` adds the aliases declared by `#[derive(ParadeDbSearchResult)]`. Decode `pdb.snippet_positions` through `to_jsonb(...)` and `decode_snippet_positions`.
 
 ## Phase 2 surface
 

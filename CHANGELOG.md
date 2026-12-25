@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Phase 3: BM25 scoring, score explanation, highlighting snippets, `ParadeDbSelectExt`, diagnostics helpers, and `#[derive(ParadeDbSearchResult)]`.
 - Phase 2: lexical operators, query builders, RHS modifiers, proximity, More Like This, synonym expand, bound PostgreSQL ranges, and typed `pdb.match` tokenizer JSON.
 - Phase 1: Workspace scaffolding, vendored `api.json5`, `ValidationError`, all 13 tokenizers with token filters and field options, `ParadeDbIndex` DDL (`CREATE INDEX`, `DROP INDEX`, `ALTER INDEX`, `REINDEX`, `CREATE EXTENSION`), synonym table/index DDL, and `ParadeDbSchemaManagerExt`.
 - Tokenizer-specific options (`remove_emojis`, `chinese_convert`, Lindera `keep_whitespace` / `nfkc` / `reading_form`), `pdb.alias` expression fields, and PR CI with live ParadeDB PG 17 coverage.
@@ -10,6 +11,11 @@
 - `partition_by` column lists, `VectorField::pgvector_col`, rustdoc examples, and crate examples.
 
 ### Fixed
+- Phase 3 fuzzy highlighting inspects only `pdb.parse` / `pdb.parse_with_field` arguments, SQL validators ignore comments, SeaORM scored fetches fail closed through checked helpers, and `pdb_project` selects `ParadeDbSearchResult` aliases.
+- Phase 3 highlighting rejects bound `pdb.parse` fuzzy text, score ordering requires a ParadeDB predicate, result aliases are validated, and snippet positions decode through JSON.
+- `EXPLAIN` helpers reject `BUFFERS` without `ANALYZE`, nested `EXPLAIN`, and multi-statement input.
+- Layer-size diagnostics decode `numeric[]` through JSON.
+- Phase 3 live tests reuse the seeded search table instead of inserting duplicate primary keys.
 - `RangeTermRelation` docs now match ParadeDB: `Contains` means the query range contains the indexed range, and `Within` means the indexed range contains the query range.
 - `search::range` and `search::range_term` now take a validated `BoundRange` and emit typed casts. Untyped `pdb.range($1)` helpers moved to `range_expr` / `range_term_expr`.
 - `expand_subquery` returns `PdbQuery`, and `PdbQuery` accepts a raw `Expr`, so `pdb_search` can take a synonym expand subquery.
