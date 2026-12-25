@@ -14,6 +14,14 @@ Re-exports [`sea-query-paradedb`](https://docs.rs/sea-query-paradedb) and, with 
 | `vector` | no | Optional SeaORM/SeaQuery pgvector type support. `VectorField` DDL works without this feature |
 | `macros` | no | Re-exports `sea-orm-paradedb-macros` |
 
+## Scoring, snippets, and diagnostics
+
+See `examples/scoring_snippets_diagnostics.rs` for a complete `ParadeDbSelectExt` query. Score helpers return `Result` and require a ParadeDB predicate first.
+
+`pdb.score` and snippets require a ParadeDB operator on the same table. Highlighting is unsupported for fuzzy queries. Pair scored or highlighted queries with a top-level `LIMIT`. SeaORM `Select::all` does not run those checks; fetch with `pdb_all_checked`, `pdb_into_model_checked`, `pdb_one_checked`, or `pdb_checked`. Selecting `pdb.score` without score order still requires `LIMIT`. BM25 statistics include rows hidden by RLS and dead rows until `VACUUM`. Enable the `macros` feature for `#[derive(ParadeDbSearchResult)]`, then call `pdb_project` to select the generated aliases.
+
+Async helpers live in `sea_orm_paradedb::diagnostics`, including `explain`, `version_info`, `indexes`, and `verify_index`. The prelude re-exports `explain` and `version_info`.
+
 ## Lexical search
 
 ```rust
