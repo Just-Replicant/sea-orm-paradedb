@@ -19,6 +19,16 @@ pub use crate::proximity::{
     proximity_in_order,
 };
 pub use crate::range::{BoundRange, PgRangeType, RangeLimit, range_bound, range_term_bound};
+pub use crate::scoring::{
+    FN_EXPLAIN_SCORE, FN_SCORE, FN_SNIPPET, FN_SNIPPET_POSITIONS, FN_SNIPPETS, SnippetOptions,
+    SnippetPositionsOptions, SnippetSortBy, SnippetsOptions, decode_snippet_positions,
+    explain_score, explain_score_expr, score, score_expr, select_has_fuzzy, select_has_limit,
+    select_has_paradedb_predicate, select_has_score, select_has_snippet, snippet, snippet_expr,
+    snippet_for_select, snippet_positions, snippet_positions_expr, snippet_positions_for_select,
+    snippet_positions_json_expr, snippets, snippets_expr, snippets_for_select,
+    validate_result_alias, validate_select_for_score, validate_select_for_snippet,
+    validate_select_limit,
+};
 pub use crate::synonym::{FN_EXPAND, expand_subquery};
 
 /// ParadeDB match-all query function (`pdb.all`).

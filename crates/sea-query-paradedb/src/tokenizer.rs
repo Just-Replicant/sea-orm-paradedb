@@ -1446,8 +1446,8 @@ fn push_filters_json(
     Ok(())
 }
 
-/// Validates a SQL identifier used as a ParadeDB field alias.
-pub(crate) fn validate_alias(alias: &str) -> Result<(), ValidationError> {
+/// Validates a SQL identifier used as a ParadeDB field alias or result alias.
+pub fn validate_alias(alias: &str) -> Result<(), ValidationError> {
     validate_ident(alias).map_err(|_| ValidationError::InvalidAlias(alias.to_string()))
 }
 

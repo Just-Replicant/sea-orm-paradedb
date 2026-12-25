@@ -6,17 +6,22 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod diagnostics;
 pub mod error;
 pub mod expr;
 pub mod indexing;
 pub mod proximity;
 pub mod query;
 pub mod range;
+pub mod scoring;
 pub mod search;
 pub mod synonym;
 pub mod tokenizer;
 pub mod version;
 
+pub use diagnostics::{
+    DiagnosticQuery, ExplainFormat, ExplainOptions, VerifyAllIndexesOptions, VerifyIndexOptions,
+};
 pub use error::ValidationError;
 pub use expr::{
     FuzzyOptions, IntoPdbRhs, IntoPdbTermSet, MAX_BOOST_FACTOR, MIN_BOOST_FACTOR, ParadeDbExpr,
@@ -28,6 +33,10 @@ pub use indexing::{
 pub use proximity::ProximityExpr;
 pub use query::PdbQuery;
 pub use range::{BoundRange, PgRangeType, RangeLimit};
+pub use scoring::{
+    SnippetOptions, SnippetPositionsOptions, SnippetSortBy, SnippetsOptions,
+    decode_snippet_positions,
+};
 pub use search::{
     FuzzyTermOptions, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN, MatchOptions,
     MoreLikeThisOptions, ParseOptions, RangeTermRelation, RegexPhraseOptions,

@@ -263,4 +263,71 @@ pub enum ValidationError {
         "pdb.more_like_this(document) does not accept fields; put the field names in the JSON document keys"
     )]
     MoreLikeThisDocumentRejectsFields,
+
+    /// A highlighting option on `pdb.snippet`, `pdb.snippets`, or `pdb.snippet_positions` was invalid.
+    #[error("invalid snippet option `{option}`: {reason}")]
+    InvalidSnippetOption {
+        /// Option name.
+        option: &'static str,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
+
+    /// Highlighting was combined with a fuzzy search query, which ParadeDB does not support.
+    #[error(
+        "ParadeDB highlighting (pdb.snippet / pdb.snippets / pdb.snippet_positions) is not supported for fuzzy search queries"
+    )]
+    FuzzyHighlightingUnsupported,
+
+    /// A query using snippets or Top-K scoring did not specify a top-level `LIMIT`.
+    #[error("query using {context} requires a top-level LIMIT clause")]
+    MissingLimit {
+        /// Feature requiring a LIMIT (e.g. "snippets", "score Top-K").
+        context: &'static str,
+    },
+
+    /// A query using `pdb.score`, `pdb.explain_score`, or snippets has no ParadeDB predicate.
+    #[error(
+        "query using {context} requires a ParadeDB search operator on the same table (or .pdb_all(key))"
+    )]
+    MissingParadeDbPredicate {
+        /// Feature requiring a ParadeDB operator.
+        context: &'static str,
+    },
+
+    /// A diagnostic function received an empty required identifier or target argument.
+    #[error("diagnostic argument `{0}` must not be empty")]
+    EmptyDiagnosticTarget(&'static str),
+
+    /// `sample_rate` on `pdb.verify_index` / `pdb.verify_all_indexes` was NaN, infinite, or outside `0.0..=1.0`.
+    #[error("invalid sample_rate {0}: must be finite and within 0.0..=1.0")]
+    InvalidSampleRate(f64),
+
+    /// `blockno` on `pdb.page_info` was negative.
+    #[error("invalid metadata block number {0}: must be >= 0")]
+    InvalidBlockNumber(i64),
+
+    /// `ctid` on `pdb.find_ctid` was not a valid PostgreSQL `(block,offset)` tuple identifier.
+    #[error("invalid PostgreSQL ctid {0:?}: expected '(block,offset)' with non-negative integers")]
+    InvalidCtid(String),
+
+    /// `EXPLAIN (BUFFERS)` was requested without `ANALYZE`.
+    #[error("EXPLAIN BUFFERS requires ANALYZE on PostgreSQL 15-17; enable analyze(true)")]
+    ExplainBuffersRequireAnalyze,
+
+    /// The statement passed to `EXPLAIN` already starts with `EXPLAIN`.
+    #[error("EXPLAIN helper received a statement that already starts with EXPLAIN")]
+    ExplainStatementAlreadyExplained,
+
+    /// The statement passed to `EXPLAIN` contained more than one SQL statement.
+    #[error("EXPLAIN helper requires a single SQL statement")]
+    ExplainMultipleStatements,
+
+    /// `pdb.snippet_positions` JSON could not be decoded into `[start, end)` pairs.
+    #[error("invalid pdb.snippet_positions payload: {0}")]
+    InvalidSnippetPositions(String),
+
+    /// A search-result projection requested a Phase 5 feature such as vector distance.
+    #[error("search result projection `{0}` is not supported in this crate version")]
+    UnsupportedSearchProjection(&'static str),
 }
