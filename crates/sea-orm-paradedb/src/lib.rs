@@ -24,27 +24,35 @@
 #![warn(missing_docs)]
 
 pub mod column_ext;
+pub mod diagnostics;
 pub mod error;
 #[cfg(feature = "migration")]
 pub mod migration;
+pub mod search_result;
+pub mod select_ext;
 
 #[cfg(feature = "macros")]
 pub use sea_orm_paradedb_macros as macros;
+#[cfg(feature = "macros")]
+pub use sea_orm_paradedb_macros::ParadeDbSearchResult;
 
 pub use sea_query_paradedb::{
     MAX_BOOST_FACTOR, MAX_INDEX_COLUMNS, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN,
     MAX_VECTOR_DIMENSIONS, MIN_BOOST_FACTOR, MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION,
     VECTOR_ALLOW_SCALAR_PARTITION_SQL, VECTOR_RESET_SCALAR_PARTITION_SQL, ensure_pg_search_version,
-    expr, indexing, pg_search_version_meets_floor, proximity, query, range, search, synonym,
-    tokenizer, version,
+    expr, indexing, pg_search_version_meets_floor, proximity, query, range, scoring, search,
+    synonym, tokenizer, version,
 };
 
 pub use column_ext::{ParadeDbColumnExt, ParadeDbEntityExt};
 pub use error::{ParadeDbError, ValidationError, validation_to_db_err};
+pub use search_result::{ParadeDbProjection, ParadeDbSearchResult as ParadeDbSearchResultFields};
+pub use select_ext::{ParadeDbCheckedSelect, ParadeDbSelectExt};
 
 /// Common imports for ParadeDB lexical search, indexing, tokenizers, and migrations.
 pub mod prelude {
     pub use crate::column_ext::{ParadeDbColumnExt, ParadeDbEntityExt};
+    pub use crate::diagnostics::{explain, version_info};
     pub use crate::error::{ParadeDbError, ValidationError};
     pub use crate::expr::{FuzzyOptions, IntoPdbRhs, IntoPdbTermSet, ParadeDbExpr};
     pub use crate::indexing::{
@@ -68,14 +76,19 @@ pub mod prelude {
     pub use crate::range::{BoundRange, PgRangeType, RangeLimit};
     pub use crate::search::{
         FuzzyTermOptions, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN, MatchOptions,
-        MoreLikeThisOptions, ParseOptions, RangeTermRelation, RegexPhraseOptions, all, boost,
-        const_score, empty, exists, expand_synonym, fuzzy, fuzzy_term, fuzzy_with,
-        match_conjunction, match_conjunction_array, match_disjunction, match_disjunction_array,
-        match_query, more_like_this_doc, more_like_this_id, parse, parse_with_field, phrase,
-        phrase_array, phrase_prefix, phrase_tokens, query, range, range_bound, range_expr,
-        range_term, range_term_bound, range_term_expr, range_term_value, regex, regex_phrase, slop,
-        table_search, term, term_set, tokenize,
+        MoreLikeThisOptions, ParseOptions, RangeTermRelation, RegexPhraseOptions, SnippetOptions,
+        SnippetPositionsOptions, SnippetSortBy, SnippetsOptions, all, boost, const_score,
+        decode_snippet_positions, empty, exists, expand_synonym, explain_score, explain_score_expr,
+        fuzzy, fuzzy_term, fuzzy_with, match_conjunction, match_conjunction_array,
+        match_disjunction, match_disjunction_array, match_query, more_like_this_doc,
+        more_like_this_id, parse, parse_with_field, phrase, phrase_array, phrase_prefix,
+        phrase_tokens, query, range, range_bound, range_expr, range_term, range_term_bound,
+        range_term_expr, range_term_value, regex, regex_phrase, score, score_expr, slop, snippet,
+        snippet_expr, snippet_positions, snippet_positions_expr, snippet_positions_json_expr,
+        snippets, snippets_expr, table_search, term, term_set, tokenize,
     };
+    pub use crate::search_result::{ParadeDbProjection, ParadeDbSearchResult};
+    pub use crate::select_ext::{ParadeDbCheckedSelect, ParadeDbSelectExt};
     pub use crate::synonym::{
         SynonymIndexCreateStatement, SynonymTableCreateStatement, SynonymTableDropStatement,
         expand_subquery,
@@ -91,4 +104,6 @@ pub mod prelude {
         MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION, ensure_pg_search_version,
         pg_search_version_meets_floor,
     };
+    #[cfg(feature = "macros")]
+    pub use sea_orm_paradedb_macros::ParadeDbSearchResult as DeriveParadeDbSearchResult;
 }
