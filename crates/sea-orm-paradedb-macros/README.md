@@ -2,9 +2,15 @@
 
 Procedural macros for [`sea-orm-paradedb`](https://docs.rs/sea-orm-paradedb).
 
-Enable the macros through `sea-orm-paradedb` with the `macros` feature.
+Enable the macros through `sea-orm-paradedb` with the `macros` feature. `ParadeDbSearchResult` is both the derive macro and the mapping trait on the parent crate. Depend on `sea-orm-paradedb`, not this crate directly:
 
-```rust
+```toml
+[dependencies]
+sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+sea-orm-paradedb = { version = "0.1", features = ["macros"] }
+```
+
+```rust,ignore
 use sea_orm::FromQueryResult;
 use sea_orm_paradedb::ParadeDbSearchResult;
 
@@ -17,6 +23,8 @@ struct ItemHit {
     snippet: Option<String>,
 }
 ```
+
+The compiling example lives on [`sea_orm_paradedb::search_result`](https://docs.rs/sea-orm-paradedb/latest/sea_orm_paradedb/search_result/). This proc-macro crate cannot depend on `sea-orm-paradedb`.
 
 Supported field attributes are `score`, `explain_score`, `snippet`, `snippets`, `snippet_positions`, and `distance`.
 

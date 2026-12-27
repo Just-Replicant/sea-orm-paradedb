@@ -8,7 +8,19 @@
 - Initial facade re-exporting `sea-query-paradedb`, `ParadeDbError`, and `ParadeDbSchemaManagerExt` for SeaORM 2.0 migrations.
 - `ensure_pg_search_ready`, `paradedb_index_status`, `drop_invalid_paradedb_indexes`, and synonym table drop helpers.
 
+- `ExplainPlan` pushdown assertion helpers (`uses_paradedb_base_scan`, `uses_paradedb_join_scan`, `uses_seq_scan`, `assert_paradedb_pushdown`, `assert_top_k_pushdown`, `assert_scores_enabled`) and unit + live PG 17 pushdown tests (including partial-index sequential-scan fallback).
+- Runnable `examples/mock_items_search.rs` end-to-end example and compiling rustdoc examples across public modules.
+- Release-ready README covering install, MSRV 1.94, TLS policy, BM25 visibility, and `mock_items` search.
+
 ### Fixed
+- Crate root and prelude export `ParadeDbSearchResult` as both the mapping trait and the derive macro.
+- `ExplainPlan` helpers recognize TEXT and JSON ParadeDB scans, Seq Scan fallbacks, Top-K execution, and `Scores: true`.
+- `ExplainPlan` parses `FORMAT JSON` structurally, including pretty-printed plans and boolean `Scores`.
+- `ExplainPlan` recognizes ParadeDB `Exec Method: TopKScanExecState` in TEXT and JSON plans. Live Phase 4 tests also assert JSON Top-K pushdown and `Scores: true`.
+- Live tests skip `pdb.more_like_this(document)` below `pg_search` 0.28.1 unless `PARADEDB_REQUIRE_FLOOR=1`.
+- README and `tests/readme_quickstart.rs` keep the `mock_items` search snippet compilable.
+- Live Phase 3 tests assert `pdb.explain_score` JSON, run synonym/vector diagnostics when `pg_search` meets 0.28.1, and drop leftover objects. Phase 4 live tests also assert JSON `EXPLAIN` pushdown. The floor test fails below 0.28.1 only when `PARADEDB_REQUIRE_FLOOR=1`.
+- `examples/mock_items_search.rs` executes the scored search and Top-K `EXPLAIN` assertions when `PARADEDB_TEST_URL` is set.
 - Checked SeaORM fetches re-validate ParadeDB `LIMIT`, predicate, and fuzzy-highlighting rules; `pdb_project` maps derive aliases onto score and snippet columns.
 - Score ordering now returns `Result` and requires a ParadeDB predicate; snippet aliases must be valid identifiers.
 - `pdb.snippet_positions` can be selected as JSON, and layer sizes decode as `f64` values.

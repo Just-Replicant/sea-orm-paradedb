@@ -9,7 +9,14 @@
 - Tokenizer-specific options, `pdb.alias` expression fields, 32-column index validation, and vector scalar-partition checks.
 - `partition_by` column lists, `VectorField::pgvector_col`, synonym table drop DDL, and `pg_search` version-floor helpers.
 
+- Dual parity audit (`tests/phase4_parity_audit.rs`) verifying every 0.1.0 operator, function, and type in vendored `api.json5` and walking the ParadeDB 0.28.3 SQL function and view reference. Distance operators and aggregate functions stay deferred to 0.2.0.
+- Compiling rustdoc examples across `lib`, `expr`, `search`, `proximity`, `range`, and `diagnostics`.
+
 ### Fixed
+- Dual parity audit matches exact SQL symbols, walks the ParadeDB 0.28.3 function reference, and checks tokenizer plus modifier casts.
+- Dual parity renders the `pdb.more_like_this` document form and requires snapshot or example coverage for every 0.1.0 symbol.
+- README quick-start SQL is compiled by `tests/readme_quickstart.rs`.
+- Compiling rustdoc examples now cover tokenizers, `PdbQuery`, index DDL, scoring, version checks, and validation errors.
 - Fuzzy highlighting detection inspects only `pdb.parse` / `pdb.parse_with_field` arguments, ignores SQL comments, and treats phrase slop as non-fuzzy.
 - `EXPLAIN` SQL rejects `BUFFERS` without `ANALYZE`, already-explained statements, and multi-statement input.
 - Layer-size queries return JSON so callers can decode `numeric[]` without driver-specific array types.

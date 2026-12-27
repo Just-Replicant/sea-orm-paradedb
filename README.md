@@ -6,123 +6,194 @@ This workspace publishes three crates:
 
 | Crate | Role |
 | --- | --- |
-| [`sea-query-paradedb`](crates/sea-query-paradedb) | Tokenizers, index DDL, and synonym DDL with no async runtime |
-| [`sea-orm-paradedb`](crates/sea-orm-paradedb) | SeaORM 2.0 facade and migration helpers |
+| [`sea-query-paradedb`](crates/sea-query-paradedb) | Zero-async SQL AST, tokenizers, index/synonym DDL, scoring, snippets, and diagnostics for SeaQuery 1.0 |
+| [`sea-orm-paradedb`](crates/sea-orm-paradedb) | SeaORM 2.0 facade, `ParadeDbColumnExt`, `ParadeDbSelectExt`, async diagnostics, and migration helpers |
 | [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | `#[derive(ParadeDbSearchResult)]` for score and snippet result mapping |
 
-## Phase 3 surface
+## Requirements & MSRV
 
-- `pdb.score`, `pdb.explain_score`, and highlighting through `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`
-- Quoted `"limit"` / `"offset"` snippet options, fuzzy-highlighting rejection, and Top-K `LIMIT` checks
-- `ParadeDbSelectExt` score order, snippet projection, `pdb_limit`, and checked fetch helpers
-- `diagnostics::explain` plus the `pdb.*` index, verify, vector, merge, and version helpers
-- BM25 scores use corpus statistics from every indexed row, including rows hidden by RLS and dead rows until `VACUUM`
+- **MSRV**: Rust `1.94` (Edition 2024)
+- **PostgreSQL**: 15, 16, 17, 18, or 19
+- **ParadeDB**: `pg_search` `0.28.1+` (tested against `paradedb/paradedb:0.28.3-pg17` on PRs and PG 15–19 nightly)
 
-```rust
-use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
-use sea_orm_paradedb::expr::ParadeDbExpr;
-use sea_orm_paradedb::search::{self, SnippetOptions};
+## Installation
 
-let snippet = search::snippet("description", SnippetOptions::default().max_num_chars(120))?;
-let (sql, _) = Query::select()
-    .expr_as(search::score("id"), "score")
-    .expr_as(snippet, "snippet")
-    .from("mock_items")
-    .and_where(Expr::col("description").pdb_match_any("running shoes"))
-    .limit(10)
-    .build(PostgresQueryBuilder);
+```toml
+[dependencies]
+sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+sea-orm-paradedb = { version = "0.1", features = ["macros"] }
 ```
 
-Highlighting requires a ParadeDB predicate, rejects fuzzy queries (including `pdb.parse("shose~2")`), and needs a top-level `LIMIT`. Selecting `pdb.score` without `ORDER BY pdb.score(...)` still requires `LIMIT`. Fetch scored or highlighted SeaORM queries with `pdb_all_checked`, `pdb_into_model_checked`, or `pdb_checked`. `pdb_project` adds the aliases declared by `#[derive(ParadeDbSearchResult)]`. Decode `pdb.snippet_positions` through `to_jsonb(...)` and `decode_snippet_positions`.
+### Feature flags (`sea-orm-paradedb`)
 
-## Phase 2 surface
+| Feature | Default | Purpose |
+| --- | --- | --- |
+| `runtime-tokio` | yes | Enables SeaORM `sqlx-postgres` + `runtime-tokio` (without picking a TLS stack) |
+| `runtime` | via default | Alias for `runtime-tokio` |
+| `migration` | yes | `ParadeDbSchemaManagerExt`, concurrent DDL helpers, and version-floor checks |
+| `macros` | no | Re-exports `#[derive(ParadeDbSearchResult)]` from `sea-orm-paradedb-macros` |
+| `vector` | no | Optional pgvector type support (`VectorField` DDL works without this feature) |
 
-- Lexical operators `@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`
-- Query builders for parse, match, phrase, regex, range, term set, More Like This, exists, and synonym expand
-- RHS modifiers `fuzzy`, `boost` (`-2048..=2048`), `const`, `slop`, and search-time tokenizer casts
-- Bound PostgreSQL ranges via `BoundRange` (`pdb.range($1::int4range)`), including exact decimal, date, and timestamp bounds
-- `pdb.parse` stays strict by default and is capped at 512 characters
+### TLS policy
 
-```rust
-use sea_query::{Expr, ExprTrait};
-use sea_orm_paradedb::prelude::*;
+`sea-orm-paradedb` deliberately enables `sea-orm/runtime-tokio` **without** selecting `tls-rustls` or `tls-native-tls`. Choose your application's TLS backend once on your own `sea-orm` or `sqlx` dependency (for example `sea-orm = { version = "2.0", features = ["runtime-tokio-rustls"] }`) to avoid pulling duplicate TLS stacks into your binary.
 
-let shoes = Expr::col("description").pdb_match_any("running shoes");
-let rating = Expr::col("rating").pdb_search(range(
-    BoundRange::int4(RangeLimit::Inclusive(4), RangeLimit::Inclusive(5))?,
-));
-```
-
-`pdb.exists()` requires the searched field to be indexed with `columnar=true`. Range helpers bind a validated `BoundRange` and cast it to an allowlisted PostgreSQL range type. Numeric membership uses `pdb_term_set`, not `===`.
-
-## Phase 1 surface
-
-- All 13 ParadeDB tokenizers, token filters, and field options
-- `CREATE INDEX ... USING paradedb`, `DROP INDEX`, `ALTER INDEX`, `REINDEX`
-- `CREATE EXTENSION IF NOT EXISTS pg_search`
-- Synonym tables (`pdb.synonym_rule`) and matching tokenizer indexes
-- `ParadeDbSchemaManagerExt` plus concurrent helpers that refuse to run inside a transaction
-- Version-floor checks against `pg_extension.extversion`
-- Vector scalar partitions that `SET` and then `RESET` `paradedb.vector_allow_scalar_partition`
-
-PostgreSQL creates a ParadeDB index in the same schema as the target table. Qualify the table with `.on((schema, table))`. `CREATE INDEX` names themselves stay unqualified.
+## Quick start (`mock_items` search)
 
 ```rust
+use sea_orm::{DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter};
 use sea_orm_paradedb::indexing::{ParadeDbField, ParadeDbIndex};
+use sea_orm_paradedb::prelude::*;
 use sea_orm_paradedb::tokenizer::{SimpleOptions, Tokenizer};
 
-let sql = ParadeDbIndex::create("search_idx")
-    .on("items")
-    .key("id")
-    .field(
-        ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
-            SimpleOptions::default().stemmer("english"),
-        )),
-    )
-    .search_tokenizer(Tokenizer::simple(SimpleOptions::default().stemmer("english")))
-    .build_sql()?;
-```
+mod mock_items {
+    use sea_orm::entity::prelude::*;
 
-`partition_by` takes typed columns:
-
-```rust
-use sea_orm_paradedb::indexing::{ParadeDbField, ParadeDbIndex};
-
-let sql = ParadeDbIndex::create("tenant_idx")
-    .on("items")
-    .key("id")
-    .field(ParadeDbField::col("description"))
-    .partition_by(["tenant_id"])
-    .build_sql()?;
-```
-
-Use [`VectorField::col`](https://docs.rs/sea-query-paradedb/latest/sea_query_paradedb/indexing/struct.VectorField.html#method.col) for native `pdb.vector(N)` columns and [`VectorField::pgvector_col`](https://docs.rs/sea-query-paradedb/latest/sea_query_paradedb/indexing/struct.VectorField.html#method.pgvector_col) for pgvector `vector(N)` columns. The optional `vector` feature enables SeaORM/SeaQuery pgvector type support; `VectorField` DDL works without it.
-
-Concurrent index builds must run outside a transaction:
-
-```rust
-impl MigrationTrait for RebuildSearchIndex {
-    fn use_transaction(&self) -> Option<bool> {
-        Some(false)
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "mock_items")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub description: String,
+        pub rating: i32,
     }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+#[derive(Clone, Debug, FromQueryResult, ParadeDbSearchResult)]
+struct MockItemHit {
+    id: i32,
+    description: String,
+    #[paradedb(score)]
+    score: f32,
+    #[paradedb(snippet)]
+    snippet: Option<String>,
+}
+
+async fn search_mock_items(
+    db: &DatabaseConnection,
+) -> Result<Vec<MockItemHit>, Box<dyn std::error::Error>> {
+    let _ddl = ParadeDbIndex::create("mock_items_search_idx")
+        .on("mock_items")
+        .key("id")
+        .field(
+            ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                SimpleOptions::default().stemmer("english"),
+            )),
+        )
+        .field(ParadeDbField::col("rating"))
+        .build_sql()?;
+
+    let rating = BoundRange::int4(RangeLimit::Inclusive(4), RangeLimit::Inclusive(5))?;
+    let select = mock_items::Entity::find()
+        .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
+        .filter(mock_items::Column::Rating.pdb_search(range(rating)))
+        .pdb_project::<MockItemHit>(
+            mock_items::Column::Id,
+            mock_items::Column::Description,
+            ParadeDbProjection::default().snippet(
+                SnippetOptions::default()
+                    .start_tag("<mark>")
+                    .end_tag("</mark>")
+                    .max_num_chars(120),
+            ),
+        )?
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)?
+        .pdb_limit(10)?;
+
+    Ok(select.pdb_into_model_checked(db).await?)
 }
 ```
 
-## Development
+`ParadeDbSearchResult` is both the result-mapping trait and, with the `macros` feature, the derive macro. One import brings both into scope. The compiling version of this search lives in `crates/sea-orm-paradedb/examples/mock_items_search.rs`.
+
+Run the full example locally. Without `PARADEDB_TEST_URL` it prints SQL; with the URL it creates the fixture, runs the scored search, and asserts Top-K pushdown.
+
+PowerShell:
+
+```powershell
+cargo run -p sea-orm-paradedb --example mock_items_search --all-features
+$env:PARADEDB_TEST_URL='postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test'
+cargo run -p sea-orm-paradedb --example mock_items_search --all-features
+```
+
+Unix shells:
 
 ```sh
+cargo run -p sea-orm-paradedb --example mock_items_search --all-features
+PARADEDB_TEST_URL=postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test \
+  cargo run -p sea-orm-paradedb --example mock_items_search --all-features
+```
+
+## Key behavioral rules
+
+- **BM25 score visibility**: ParadeDB computes BM25 corpus statistics across every indexed document, including rows hidden by PostgreSQL Row-Level Security (RLS) and dead tuples until `VACUUM` cleans them up. Do not treat raw BM25 scores as tenant-isolated statistics.
+- **Highlighting & Top-K `LIMIT`**: `pdb.score` and snippets require a ParadeDB operator on the same table and a top-level `LIMIT`. Highlighting rejects fuzzy queries (including `pdb.parse("shose~2")`). Fetch scored or highlighted SeaORM queries through `pdb_all_checked`, `pdb_into_model_checked`, `pdb_one_checked`, or `pdb_checked`.
+- **Concurrent DDL**: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, and `REINDEX INDEX CONCURRENTLY` cannot run inside a transaction. Set `MigrationTrait::use_transaction()` to `Some(false)` or use the non-transactional helpers in `sea_orm_paradedb::migration`.
+- **EXPLAIN pushdown verification**: Use `sea_orm_paradedb::diagnostics::explain` / `explain_with` and `ExplainPlan::assert_paradedb_pushdown`, `assert_top_k_pushdown`, and `assert_scores_enabled` to verify ParadeDB Custom Scan pushdown and guard against `Seq Scan` fallbacks.
+
+## 0.1.0 scope & roadmap
+
+- **0.1.0 (this release)**: All 13 ParadeDB tokenizers, token filters, index/synonym DDL, concurrent migrations, lexical search operators (`@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`), query builders, RHS modifiers, proximity, synonyms, BM25 scoring, snippet highlighting, `#[derive(ParadeDbSearchResult)]`, diagnostics, `EXPLAIN` pushdown verification, and dual parity audit (`api.json5` + full ParadeDB SQL function reference). Distance operators, aggregates, hybrid RRF, and join helpers ship in 0.2.0.
+- **0.2.0 (planned)**: Typed `pdb.agg` / `pdb.combine_agg` window facets, opt-in aggregate pushdown, vector distance operators (`<->`, `<=>`, `<#>`) and filtered ANN, hybrid Reciprocal Rank Fusion (RRF), and `ParadeDB Join Scan` helpers.
+
+## Testing & Verification
+
+PowerShell:
+
+```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+$env:RUSTDOCFLAGS='-D warnings'
+cargo doc --workspace --no-deps --all-features
 cargo test --workspace --all-features
 cargo test --workspace --all-features --doc
 cargo deny check
 ```
 
-Live ParadeDB tests are ignored by default and require `pg_search` 0.28.1 or later:
+Unix shells:
 
 ```sh
-PARADEDB_TEST_URL=postgres://db:db@localhost:5432/sea_orm_paradedb_test \
-  cargo test -p sea-orm-paradedb --test live_pg17 -- --ignored --nocapture
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo test --workspace --all-features
+cargo test --workspace --all-features --doc
+cargo deny check
 ```
 
-MSRV is Rust 1.94. License: MIT.
+Live ParadeDB integration and `EXPLAIN` pushdown tests.
+
+PowerShell:
+
+```powershell
+$env:PARADEDB_TEST_URL='postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test'
+cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
+```
+
+Unix shells:
+
+```sh
+PARADEDB_TEST_URL=postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test \
+  cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
+```
+
+Set `PARADEDB_REQUIRE_FLOOR=1` to fail when `pg_search` is below `0.28.1`. CI does this. Local instances below the floor skip `pdb.*` diagnostics and the `pdb.more_like_this` document query.
+
+## First crates.io publish
+
+Publish 0.1.0 manually, in this order:
+
+1. `cargo publish --locked -p sea-query-paradedb`
+2. `cargo publish --locked -p sea-orm-paradedb-macros`
+3. `cargo publish --locked -p sea-orm-paradedb`
+
+Then confirm docs.rs builds, switch CI to `cargo publish --dry-run --locked -p sea-orm-paradedb`, enable crates.io trusted publishing, and restore the release-plz `push` trigger on `main`. Later releases go through release-plz.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
