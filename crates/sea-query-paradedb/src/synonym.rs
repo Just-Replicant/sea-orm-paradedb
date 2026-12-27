@@ -1,4 +1,18 @@
 //! ParadeDB synonym table and synonym index DDL builders (`pdb.synonym_rule`).
+//!
+//! ```
+//! use sea_query_paradedb::synonym::{SynonymIndexCreateStatement, SynonymTableCreateStatement};
+//!
+//! let table = SynonymTableCreateStatement::new("shop_synonyms")
+//!     .if_not_exists()
+//!     .build_sql()
+//!     .unwrap();
+//! let index = SynonymIndexCreateStatement::new("shop_synonyms_idx", "shop_synonyms")
+//!     .build_sql()
+//!     .unwrap();
+//! assert!(table.contains("pdb.synonym_rule"));
+//! assert!(index.contains("shop_synonyms"));
+//! ```
 
 use sea_query::{
     DynIden, Expr, IntoColumnRef, IntoIden, IntoTableRef, Query, QueryStatementBuilder, TableRef,

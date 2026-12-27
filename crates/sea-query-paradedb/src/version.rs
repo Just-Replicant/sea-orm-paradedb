@@ -1,4 +1,14 @@
 //! `pg_search` version floor checks for ParadeDB 0.28.x.
+//!
+//! ```
+//! use sea_query_paradedb::version::{
+//!     MIN_PG_SEARCH_VERSION, ensure_pg_search_version, pg_search_version_meets_floor,
+//! };
+//!
+//! assert!(pg_search_version_meets_floor("0.28.3-pg17"));
+//! assert!(ensure_pg_search_version(MIN_PG_SEARCH_VERSION).is_ok());
+//! assert!(ensure_pg_search_version("0.28.0").is_err());
+//! ```
 
 use crate::error::ValidationError;
 

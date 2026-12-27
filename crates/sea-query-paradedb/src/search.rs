@@ -1,4 +1,20 @@
 //! ParadeDB lexical query builders, options, RHS modifiers, column alias cast, and synonym expansion.
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::search::{self, ParseOptions};
+//!
+//! let parsed = search::parse("running AND shoes", ParseOptions::default()).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_search(parsed))
+//!     .and_where(Expr::col(Alias::new("rating")).pdb_term_set([4_i32, 5_i32]))
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("pdb.parse"));
+//! assert!(sql.contains("pdb.term_set"));
+//! ```
 
 use sea_query::{Expr, IntoColumnRef, IntoTableRef, Value};
 

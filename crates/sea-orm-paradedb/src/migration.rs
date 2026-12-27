@@ -12,6 +12,26 @@
 //! reset it afterwards, including when the statement fails. The helper pins one
 //! pooled PostgreSQL connection so `SET`, `CREATE INDEX`, and `RESET` share a
 //! session.
+//!
+//! ```no_run
+//! use sea_orm_migration::SchemaManager;
+//! use sea_orm_paradedb::indexing::{ParadeDbField, ParadeDbIndex};
+//! use sea_orm_paradedb::migration::{ParadeDbSchemaManagerExt, ensure_pg_search_ready};
+//!
+//! # async fn demo(manager: &SchemaManager<'_>) -> Result<(), sea_orm::DbErr> {
+//! manager.create_pg_search_extension().await?;
+//! ensure_pg_search_ready(manager.get_connection()).await?;
+//! manager
+//!     .create_paradedb_index(
+//!         ParadeDbIndex::create("search_idx")
+//!             .on("mock_items")
+//!             .key("id")
+//!             .field(ParadeDbField::col("description")),
+//!     )
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::sync::Arc;
 

@@ -1,4 +1,32 @@
 //! SeaORM `ColumnTrait` and `EntityTrait` extension traits for ParadeDB lexical search.
+//!
+//! ```
+//! use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
+//! use sea_orm_paradedb::prelude::*;
+//!
+//! mod mock_items {
+//!     use sea_orm::entity::prelude::*;
+//!     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+//!     #[sea_orm(table_name = "mock_items")]
+//!     pub struct Model {
+//!         #[sea_orm(primary_key)]
+//!         pub id: i32,
+//!         pub description: String,
+//!         pub rating: i32,
+//!     }
+//!     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+//!     pub enum Relation {}
+//!     impl ActiveModelBehavior for ActiveModel {}
+//! }
+//!
+//! let sql = mock_items::Entity::find()
+//!     .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
+//!     .filter(mock_items::Column::Rating.pdb_term_set([4_i32, 5_i32]))
+//!     .build(DbBackend::Postgres)
+//!     .sql;
+//! assert!(sql.contains("|||"));
+//! assert!(sql.contains("pdb.term_set"));
+//! ```
 
 use sea_orm::{ColumnTrait, EntityTrait};
 use sea_query::{Expr, Value};

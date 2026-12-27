@@ -4,6 +4,15 @@
 //! `unicode_words`, `simple`, `icu`, `chinese_compatible`, `jieba`, `lindera`,
 //! `literal`, `literal_normalized`, `ngram`, `edge_ngram`, `regex_pattern`,
 //! `source_code`, and `whitespace`.
+//!
+//! ```
+//! use sea_query_paradedb::tokenizer::{SimpleOptions, Tokenizer};
+//!
+//! let tokenizer = Tokenizer::simple(SimpleOptions::default().stemmer("english"));
+//! let sql = tokenizer.to_sql_cast().unwrap();
+//! assert!(sql.contains("pdb.simple"));
+//! assert!(sql.contains("english"));
+//! ```
 
 use crate::error::ValidationError;
 

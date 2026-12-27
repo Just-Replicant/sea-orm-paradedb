@@ -1,4 +1,43 @@
 //! SeaORM `Select<E>` extension trait for ParadeDB scoring, snippets, and `LIMIT` enforcement.
+//!
+//! ```
+//! use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
+//! use sea_orm_paradedb::prelude::*;
+//!
+//! mod mock_items {
+//!     use sea_orm::entity::prelude::*;
+//!     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+//!     #[sea_orm(table_name = "mock_items")]
+//!     pub struct Model {
+//!         #[sea_orm(primary_key)]
+//!         pub id: i32,
+//!         pub description: String,
+//!     }
+//!     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+//!     pub enum Relation {}
+//!     impl ActiveModelBehavior for ActiveModel {}
+//! }
+//!
+//! let select = mock_items::Entity::find()
+//!     .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
+//!     .pdb_select_score(mock_items::Column::Id, "score")
+//!     .unwrap()
+//!     .pdb_snippet_as(
+//!         mock_items::Column::Description,
+//!         "snippet",
+//!         SnippetOptions::default().max_num_chars(120),
+//!     )
+//!     .unwrap()
+//!     .pdb_order_by_score_desc(mock_items::Column::Id)
+//!     .unwrap()
+//!     .pdb_limit(10)
+//!     .unwrap();
+//!
+//! let sql = select.pdb_checked().unwrap().into_select().build(DbBackend::Postgres).sql;
+//! assert!(sql.contains("pdb.score"));
+//! assert!(sql.contains("pdb.snippet"));
+//! assert!(sql.contains("LIMIT"));
+//! ```
 
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,

@@ -11,6 +11,19 @@
 //! - `pdb.verify_index` and `pdb.verify_all_indexes` are operator integrity scans.
 //! - `pdb.merge_lock_garbage_collect` requires table `MAINTAIN` on PostgreSQL 17+ (including
 //!   `pg_maintain`) or table ownership on older PostgreSQL versions.
+//!
+//! ```
+//! use sea_query_paradedb::diagnostics::{self, ExplainOptions, VerifyIndexOptions};
+//!
+//! let explain = diagnostics::explain_sql(
+//!     "SELECT id FROM mock_items WHERE description ||| 'shoes'",
+//!     ExplainOptions::default().analyze(true).verbose(true),
+//! ).unwrap();
+//! assert!(explain.starts_with("EXPLAIN (ANALYZE, VERBOSE) SELECT"));
+//!
+//! let verify = diagnostics::verify_index_query("search_idx", VerifyIndexOptions::default()).unwrap();
+//! assert!(verify.sql.contains("pdb.verify_index"));
+//! ```
 
 use sea_query::{Expr, Value};
 

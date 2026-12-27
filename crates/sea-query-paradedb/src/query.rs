@@ -1,4 +1,19 @@
 //! Typed `PdbQuery` wrapper for the right-hand side of ParadeDB's `@@@` operator.
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::search::{self, ParseOptions};
+//!
+//! let parsed = search::parse("running shoes", ParseOptions::default()).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_search(parsed))
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("@@@"));
+//! assert!(sql.contains("pdb.parse"));
+//! ```
 
 use sea_query::Expr;
 

@@ -1,4 +1,14 @@
 //! Error types for `sea-orm-paradedb`.
+//!
+//! ```
+//! use sea_orm_paradedb::{ParadeDbError, ValidationError, validation_to_db_err};
+//!
+//! let validation = ValidationError::UnknownTokenizer("nope".into());
+//! let err = ParadeDbError::from(validation.clone());
+//! assert!(matches!(err, ParadeDbError::Validation(_)));
+//! let db_err = validation_to_db_err(validation);
+//! assert!(db_err.to_string().contains("unknown ParadeDB tokenizer"));
+//! ```
 
 pub use sea_query_paradedb::ValidationError;
 

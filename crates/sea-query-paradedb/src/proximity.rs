@@ -1,4 +1,22 @@
 //! ParadeDB proximity query builders (`##`, `##>`, `pdb.prox_*`, `pdb.proximity*`).
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::proximity::{prox_not, prox_term};
+//!
+//! let running = prox_term("running").unwrap();
+//! let shoes = prox_term("shoes").unwrap();
+//! let boots = prox_term("boots").unwrap();
+//! let prox = running.within_ordered(2, prox_not(shoes, boots, Some(1), None));
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_search(prox))
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("##>"));
+//! assert!(sql.contains("pdb.prox_not"));
+//! ```
 
 use sea_query::Expr;
 

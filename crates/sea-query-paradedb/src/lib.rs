@@ -2,6 +2,30 @@
 //!
 //! This crate has zero async runtime or `sqlx` dependency and can be used standalone
 //! with `sea-query` or through `sea-orm-paradedb`.
+//!
+//! # Quick example
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::scoring::{self, SnippetOptions};
+//!
+//! let snippet = scoring::snippet("description", SnippetOptions::default().max_num_chars(120)).unwrap();
+//! let (sql, values) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .expr_as(scoring::score("id"), Alias::new("score"))
+//!     .expr_as(snippet, Alias::new("snippet"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+//!     .order_by_expr(scoring::score("id"), sea_query::Order::Desc)
+//!     .limit(10)
+//!     .build(PostgresQueryBuilder);
+//!
+//! assert!(sql.contains("pdb.score"));
+//! assert!(sql.contains("pdb.snippet"));
+//! assert!(sql.contains("|||"));
+//! assert!(!values.0.is_empty());
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

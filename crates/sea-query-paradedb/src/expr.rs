@@ -1,4 +1,19 @@
 //! ParadeDB SQL operators, RHS modifiers, and the `ParadeDbExpr` extension trait.
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::search;
+//!
+//! let boosted = search::boost("running shoes", 2.0).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_match_any(boosted))
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("|||"));
+//! assert!(sql.contains("pdb.boost(2)"));
+//! ```
 
 use sea_query::{Expr, Value};
 

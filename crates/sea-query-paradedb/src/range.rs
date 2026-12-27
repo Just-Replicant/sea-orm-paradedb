@@ -2,6 +2,21 @@
 //!
 //! `sea-query-sqlx` 0.9.1 cannot bind native range values, so these helpers bind the
 //! PostgreSQL range literal as text and cast it to an allowlisted range type.
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::range::{BoundRange, RangeLimit};
+//! use sea_query_paradedb::search;
+//!
+//! let r = BoundRange::int4(RangeLimit::Inclusive(3), RangeLimit::Inclusive(5)).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("rating")).pdb_search(search::range(r)))
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("pdb.range($1::int4range)"));
+//! ```
 
 use crate::error::ValidationError;
 use crate::query::PdbQuery;

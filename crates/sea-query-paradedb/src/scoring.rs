@@ -10,6 +10,23 @@
 //! Because a BM25 score can reflect corpus statistics from rows the caller is not allowed to
 //! read, return `pdb.score` only when the index is private to that caller, keep restricted rows
 //! in a separate table and index, or omit scores from restricted API responses.
+//!
+//! ```
+//! use sea_query::{Alias, Order, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::scoring::{self, SnippetOptions};
+//!
+//! let snippet = scoring::snippet("description", SnippetOptions::default().max_num_chars(80)).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .expr_as(scoring::score("id"), Alias::new("score"))
+//!     .expr_as(snippet, Alias::new("snippet"))
+//!     .from(Alias::new("mock_items"))
+//!     .order_by_expr(scoring::score("id"), Order::Desc)
+//!     .limit(10)
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("pdb.score"));
+//! assert!(sql.contains("pdb.snippet"));
+//! ```
 
 use sea_query::{Expr, IntoColumnRef, PostgresQueryBuilder, SelectStatement, Value};
 

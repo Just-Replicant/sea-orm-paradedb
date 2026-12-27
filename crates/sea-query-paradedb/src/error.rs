@@ -1,4 +1,12 @@
 //! Validation errors returned by ParadeDB SQL and DDL builders.
+//!
+//! ```
+//! use sea_query_paradedb::error::ValidationError;
+//! use sea_query_paradedb::search;
+//!
+//! let err = search::parse("", Default::default()).unwrap_err();
+//! assert_eq!(err, ValidationError::EmptyParseQuery);
+//! ```
 
 use thiserror::Error;
 

@@ -1,5 +1,23 @@
 //! ParadeDB index DDL builders (`CREATE INDEX ... USING paradedb`, `DROP INDEX`,
 //! `ALTER INDEX`, `REINDEX`, and `CREATE EXTENSION IF NOT EXISTS pg_search`).
+//!
+//! ```
+//! use sea_query_paradedb::indexing::{ParadeDbField, ParadeDbIndex};
+//! use sea_query_paradedb::tokenizer::{SimpleOptions, Tokenizer};
+//!
+//! let sql = ParadeDbIndex::create("search_idx")
+//!     .on("mock_items")
+//!     .key("id")
+//!     .field(
+//!         ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+//!             SimpleOptions::default().stemmer("english"),
+//!         )),
+//!     )
+//!     .build_sql()
+//!     .unwrap();
+//! assert!(sql.contains("USING paradedb"));
+//! assert!(sql.contains("pdb.simple"));
+//! ```
 
 use sea_query::{
     Condition, DynIden, Expr, IntoCondition, IntoIden, IntoTableRef, PostgresQueryBuilder, Query,
