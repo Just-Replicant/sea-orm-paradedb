@@ -581,6 +581,7 @@ pub fn validate_select_limit(select: &SelectStatement) -> Result<(), ValidationE
             context: "pdb.score / pdb.explain_score",
         });
     }
+    crate::agg::validate_sql_agg_visibility(&sql)?;
     if (has_snippet || has_score) && !sql_has_top_level_limit(&sql) {
         let context = if has_snippet {
             "snippets"

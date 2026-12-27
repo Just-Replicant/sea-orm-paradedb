@@ -28,6 +28,12 @@ use crate::query::PdbQuery;
 use crate::synonym;
 use crate::tokenizer::Tokenizer;
 
+pub use crate::agg::{
+    Agg, AggExpr, AggOrder, AggregateVisibility, CardinalityAgg, CombineAggExpr, DateHistogramAgg,
+    FN_AGG, FN_COMBINE_AGG, HistogramAgg, PercentilesAgg, RangeAgg, TermsAgg, TopHitsAgg, agg,
+    agg_default, combine_agg, sql_extract_agg_visibilities, try_agg,
+    validate_select_agg_visibility,
+};
 pub use crate::proximity::{
     FN_PROX_ARRAY, FN_PROX_CLAUSE, FN_PROX_CLAUSE_IN_ORDER, FN_PROX_NOT, FN_PROX_REGEX,
     FN_PROX_TERM, FN_PROXIMITY, FN_PROXIMITY_IN_ORDER, ProximityExpr, prox_array, prox_clause,

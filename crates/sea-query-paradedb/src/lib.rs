@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod agg;
 pub mod diagnostics;
 pub mod error;
 pub mod expr;
@@ -43,6 +44,10 @@ pub mod synonym;
 pub mod tokenizer;
 pub mod version;
 
+pub use agg::{
+    Agg, AggExpr, AggOrder, AggregateVisibility, CardinalityAgg, CombineAggExpr, DateHistogramAgg,
+    FN_AGG, FN_COMBINE_AGG, HistogramAgg, PercentilesAgg, RangeAgg, TermsAgg, TopHitsAgg,
+};
 pub use diagnostics::{
     DiagnosticQuery, ExplainFormat, ExplainOptions, VerifyAllIndexesOptions, VerifyIndexOptions,
 };

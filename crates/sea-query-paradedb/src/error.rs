@@ -338,4 +338,24 @@ pub enum ValidationError {
     /// A search-result projection requested a Phase 5 feature such as vector distance.
     #[error("search result projection `{0}` is not supported in this crate version")]
     UnsupportedSearchProjection(&'static str),
+
+    /// A `pdb.agg` specification was malformed (empty field, invalid bounds, or non-object JSON).
+    #[error("invalid ParadeDB aggregation specification: {0}")]
+    InvalidAggSpec(String),
+
+    /// `pdb.combine_agg` does not support `filter` JSON aggregates.
+    #[error(
+        "pdb.combine_agg does not support filter JSON aggregates; use Agg::value_count on a non-null scalar field instead"
+    )]
+    CombineAggRejectsFilter,
+
+    /// Multiple `pdb.agg` calls in the same query specified different visibility modes.
+    #[error(
+        "all pdb.agg calls in a single query must use the same visibility mode; found: {}",
+        found.join(", ")
+    )]
+    MixedAggregateVisibility {
+        /// Distinct visibility modes detected in the query.
+        found: Vec<String>,
+    },
 }
