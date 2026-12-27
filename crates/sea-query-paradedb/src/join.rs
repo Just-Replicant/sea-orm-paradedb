@@ -1,0 +1,367 @@
+//! ParadeDB join pushdown helpers (`ParadeDB Join Scan`).
+//!
+//! ParadeDB accelerates `JOIN` queries when every participating table has a ParadeDB index,
+//! the query has a ParadeDB search operator or vector distance `ORDER BY`, all join/filter/
+//! `ORDER BY` columns are indexed (text and JSON fields must be `columnar`), and
+//! row-returning joins include a `LIMIT`.
+//!
+//! # Examples
+//!
+//! ```
+//! use sea_query::{Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::join::{self, JoinPushdown};
+//!
+//! let combined_score = join::score_sum((Alias::new("items"), Alias::new("id")), (Alias::new("brands"), Alias::new("id")));
+//! let mut select = Query::select();
+//! select
+//!     .column((Alias::new("items"), Alias::new("id")))
+//!     .expr_as(combined_score.clone(), Alias::new("score"))
+//!     .from(Alias::new("items"))
+//!     .inner_join(
+//!         Alias::new("brands"),
+//!         Expr::col((Alias::new("items"), Alias::new("brand_id")))
+//!             .equals((Alias::new("brands"), Alias::new("id"))),
+//!     )
+//!     .order_by_expr(combined_score, Order::Desc)
+//!     .limit(10);
+//!
+//! join::require_limit(&select).unwrap();
+//! let (sql, _) = select.build(PostgresQueryBuilder);
+//! assert!(sql.contains("pdb.score"));
+//! assert!(sql.contains("LIMIT"));
+//! ```
+
+use sea_query::{ColumnRef, Expr, IntoColumnRef, PostgresQueryBuilder, SelectStatement};
+
+use crate::error::ValidationError;
+use crate::indexing::VectorMetric;
+use crate::scoring::{self, select_has_limit};
+use crate::tokenizer::format_f64;
+use crate::vector::{MAX_VECTOR_TIEBREAKERS, validate_no_score_and_vector};
+
+/// A `(left_table, left_col)` to `(right_table, right_col)` join key pair.
+pub type JoinKeyPair = ((String, String), (String, String));
+
+/// Supported PostgreSQL join types for ParadeDB join pushdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JoinType {
+    /// `INNER JOIN`.
+    Inner,
+    /// `LEFT [OUTER] JOIN`.
+    Left,
+    /// `RIGHT [OUTER] JOIN`.
+    Right,
+    /// `FULL [OUTER] JOIN`.
+    Full,
+    /// `CROSS JOIN`.
+    Cross,
+    /// Semi-join (`EXISTS` / `IN`).
+    Semi,
+    /// Anti-join (`NOT EXISTS` / `NOT IN`).
+    Anti,
+}
+
+/// Score-based `ORDER BY` metadata recorded on [`JoinPushdown`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinScoreOrder {
+    /// Participating table key columns and their positive weights.
+    pub terms: Vec<(String, String, f64)>,
+    /// Whether unmatched outer-join rows wrap `pdb.score(...)` in `COALESCE(..., 0)`.
+    pub outer_coalesce: bool,
+}
+
+/// Vector distance `ORDER BY` metadata recorded on [`JoinPushdown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinVectorOrder {
+    /// Table owning the vector column.
+    pub table: String,
+    /// Vector column name.
+    pub column: String,
+    /// Vector distance metric.
+    pub metric: VectorMetric,
+    /// Tiebreaker `(table, column)` pairs; every tiebreaker must belong to `table`.
+    pub tiebreakers: Vec<(String, String)>,
+}
+
+/// Declarative descriptor and validator for ParadeDB join pushdown queries.
+///
+/// Records participating indexed tables, indexed join keys, `LIMIT`, and either a score
+/// or vector distance ordering (never both).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JoinPushdown {
+    tables: Vec<String>,
+    join_keys: Vec<JoinKeyPair>,
+    join_type: Option<JoinType>,
+    limit: Option<u64>,
+    is_aggregate: bool,
+    score_order: Option<JoinScoreOrder>,
+    vector_order: Option<JoinVectorOrder>,
+}
+
+impl JoinPushdown {
+    /// Creates an empty join pushdown descriptor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a participating table that has a ParadeDB index.
+    #[must_use]
+    pub fn table(mut self, name: impl Into<String>) -> Self {
+        self.tables.push(name.into());
+        self
+    }
+
+    /// Sets the join type.
+    #[must_use]
+    pub const fn join_type(mut self, join_type: JoinType) -> Self {
+        self.join_type = Some(join_type);
+        self
+    }
+
+    /// Records an indexed join key pair `(left_table.left_col = right_table.right_col)`.
+    #[must_use]
+    pub fn join_key(
+        mut self,
+        left_table: impl Into<String>,
+        left_col: impl Into<String>,
+        right_table: impl Into<String>,
+        right_col: impl Into<String>,
+    ) -> Self {
+        self.join_keys.push((
+            (left_table.into(), left_col.into()),
+            (right_table.into(), right_col.into()),
+        ));
+        self
+    }
+
+    /// Records the row-returning `LIMIT`.
+    #[must_use]
+    pub const fn limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Marks this join as an aggregate / `GROUP BY` join (which does not require `LIMIT`).
+    #[must_use]
+    pub const fn aggregate_only(mut self, is_aggregate: bool) -> Self {
+        self.is_aggregate = is_aggregate;
+        self
+    }
+
+    /// Records a score-ordered join across one or more tables.
+    #[must_use]
+    pub fn score_order(mut self, order: JoinScoreOrder) -> Self {
+        self.score_order = Some(order);
+        self
+    }
+
+    /// Records a vector-distance-ordered join.
+    #[must_use]
+    pub fn vector_order(mut self, order: JoinVectorOrder) -> Self {
+        self.vector_order = Some(order);
+        self
+    }
+
+    /// Returns the recorded participating tables.
+    #[must_use]
+    pub fn tables(&self) -> &[String] {
+        &self.tables
+    }
+
+    /// Returns the recorded join keys.
+    #[must_use]
+    pub fn join_keys(&self) -> &[JoinKeyPair] {
+        &self.join_keys
+    }
+
+    /// Returns the recorded `LIMIT`, if any.
+    #[must_use]
+    pub const fn limit_value(&self) -> Option<u64> {
+        self.limit
+    }
+
+    /// Validates all ParadeDB join pushdown invariants on this descriptor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.tables.len() < 2 {
+            return Err(ValidationError::InvalidJoinConfig(
+                "JoinPushdown requires at least two participating tables".into(),
+            ));
+        }
+        for t in &self.tables {
+            if t.trim().is_empty() {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "participating table name must not be empty".into(),
+                ));
+            }
+        }
+        for ((lt, lc), (rt, rc)) in &self.join_keys {
+            if lt.trim().is_empty()
+                || lc.trim().is_empty()
+                || rt.trim().is_empty()
+                || rc.trim().is_empty()
+            {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "join key table and column names must not be empty".into(),
+                ));
+            }
+        }
+        if !self.is_aggregate {
+            match self.limit {
+                Some(0) => {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "join LIMIT must be >= 1".into(),
+                    ));
+                }
+                None => return Err(ValidationError::MissingJoinLimit),
+                Some(_) => {}
+            }
+        }
+        if self.score_order.is_some() && self.vector_order.is_some() {
+            return Err(ValidationError::ScoreAndVectorOrderUnsupported);
+        }
+        if let Some(score) = &self.score_order {
+            if score.terms.is_empty() {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "JoinScoreOrder requires at least one score term".into(),
+                ));
+            }
+            for (table, col, weight) in &score.terms {
+                if table.trim().is_empty() || col.trim().is_empty() {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "JoinScoreOrder table and column names must not be empty".into(),
+                    ));
+                }
+                validate_positive_weight(*weight)?;
+            }
+        }
+        if let Some(vec_order) = &self.vector_order {
+            if vec_order.table.trim().is_empty() || vec_order.column.trim().is_empty() {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "JoinVectorOrder table and column names must not be empty".into(),
+                ));
+            }
+            if vec_order.tiebreakers.len() > MAX_VECTOR_TIEBREAKERS {
+                return Err(ValidationError::TooManyVectorTiebreakers {
+                    count: vec_order.tiebreakers.len(),
+                    max: MAX_VECTOR_TIEBREAKERS,
+                });
+            }
+            for (tb_table, tb_col) in &vec_order.tiebreakers {
+                if tb_col.trim().is_empty() {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "JoinVectorOrder tiebreaker column must not be empty".into(),
+                    ));
+                }
+                if tb_table != &vec_order.table {
+                    return Err(ValidationError::JoinVectorTiebreakTableMismatch {
+                        vector_table: vec_order.table.clone(),
+                        tiebreak_table: tb_table.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates both this descriptor and a concrete SeaQuery [`SelectStatement`].
+    pub fn validate_select(&self, select: &SelectStatement) -> Result<(), ValidationError> {
+        self.validate()?;
+        if !self.is_aggregate {
+            require_limit(select)?;
+        }
+        validate_no_score_and_vector(select)?;
+        Ok(())
+    }
+}
+
+/// Rejects a row-returning join [`SelectStatement`] that has no top-level `LIMIT`.
+pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
+    if !select_has_limit(select) {
+        return Err(ValidationError::MissingJoinLimit);
+    }
+    Ok(())
+}
+
+/// Returns `true` if the rendered SQL contains a `JOIN` clause.
+#[must_use]
+pub fn select_has_join(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_join(&sql)
+}
+
+pub(crate) fn sql_has_join(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    upper.contains(" JOIN ")
+}
+
+/// Emits `(pdb.score(left_key) + pdb.score(right_key))`.
+#[must_use]
+pub fn score_sum(left_key: impl IntoColumnRef, right_key: impl IntoColumnRef) -> Expr {
+    let left = scoring::score(left_key);
+    let right = scoring::score(right_key);
+    Expr::cust_with_exprs("($1 + $2)", [left, right])
+}
+
+/// Emits `(weight * pdb.score(key))` for a positive finite constant `weight`.
+pub fn score_weighted(key: impl IntoColumnRef, weight: f64) -> Result<Expr, ValidationError> {
+    validate_positive_weight(weight)?;
+    let w = format_f64(weight);
+    let score = scoring::score(key);
+    Ok(Expr::cust_with_exprs(format!("({w} * $1)"), [score]))
+}
+
+/// Emits a weighted sum of per-table `pdb.score(...)` expressions:
+/// `(w1 * pdb.score(k1) + w2 * pdb.score(k2) + ...)`.
+pub fn score_sum_weighted(terms: &[(ColumnRef, f64)]) -> Result<Expr, ValidationError> {
+    if terms.is_empty() {
+        return Err(ValidationError::InvalidJoinConfig(
+            "score_sum_weighted requires at least one (key, weight) term".into(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(terms.len());
+    let mut exprs = Vec::with_capacity(terms.len());
+    for (idx, (key, weight)) in terms.iter().enumerate() {
+        validate_positive_weight(*weight)?;
+        let w = format_f64(*weight);
+        parts.push(format!("({w} * ${})", idx + 1));
+        exprs.push(scoring::score(key.clone()));
+    }
+    Ok(Expr::cust_with_exprs(
+        format!("({})", parts.join(" + ")),
+        exprs,
+    ))
+}
+
+/// Emits `COALESCE(pdb.score(key), 0)` for the nullable side of an outer join.
+#[must_use]
+pub fn outer_score(key: impl IntoColumnRef) -> Expr {
+    let score = scoring::score(key);
+    Expr::cust_with_exprs("COALESCE($1, 0)", [score])
+}
+
+/// Emits `(COALESCE(pdb.score(left_key), 0) + COALESCE(pdb.score(right_key), 0))`
+/// for outer joins where either side may be unmatched.
+#[must_use]
+pub fn outer_score_sum(left_key: impl IntoColumnRef, right_key: impl IntoColumnRef) -> Expr {
+    let left = outer_score(left_key);
+    let right = outer_score(right_key);
+    Expr::cust_with_exprs("($1 + $2)", [left, right])
+}
+
+/// Emits `(weight * COALESCE(pdb.score(key), 0))` for a positive finite constant `weight`.
+pub fn outer_score_weighted(key: impl IntoColumnRef, weight: f64) -> Result<Expr, ValidationError> {
+    validate_positive_weight(weight)?;
+    let w = format_f64(weight);
+    let score = outer_score(key);
+    Ok(Expr::cust_with_exprs(format!("({w} * $1)"), [score]))
+}
+
+fn validate_positive_weight(weight: f64) -> Result<(), ValidationError> {
+    if !weight.is_finite() || weight <= 0.0 {
+        return Err(ValidationError::InvalidJoinConfig(format!(
+            "join score weight {weight} must be finite and > 0.0"
+        )));
+    }
+    Ok(())
+}

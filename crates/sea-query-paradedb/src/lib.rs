@@ -34,7 +34,9 @@ pub mod agg;
 pub mod diagnostics;
 pub mod error;
 pub mod expr;
+pub mod hybrid;
 pub mod indexing;
+pub mod join;
 pub mod proximity;
 pub mod query;
 pub mod range;
@@ -56,10 +58,12 @@ pub use error::ValidationError;
 pub use expr::{
     FuzzyOptions, IntoPdbRhs, IntoPdbTermSet, MAX_BOOST_FACTOR, MIN_BOOST_FACTOR, ParadeDbExpr,
 };
+pub use hybrid::{DEFAULT_RRF_K, RrfBranch, RrfBranchKind, RrfBuilder};
 pub use indexing::{
     MAX_INDEX_COLUMNS, MAX_VECTOR_DIMENSIONS, VECTOR_ALLOW_SCALAR_PARTITION_SQL,
     VECTOR_RESET_SCALAR_PARTITION_SQL,
 };
+pub use join::{JoinPushdown, JoinScoreOrder, JoinType, JoinVectorOrder};
 pub use proximity::ProximityExpr;
 pub use query::PdbQuery;
 pub use range::{BoundRange, PgRangeType, RangeLimit};

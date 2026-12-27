@@ -398,4 +398,27 @@ pub enum ValidationError {
     /// A vector distance `ORDER BY` query is missing a `LIMIT`.
     #[error("vector distance ORDER BY requires a LIMIT for ParadeDB ANN pushdown")]
     MissingVectorLimit,
+
+    /// A hybrid Reciprocal Rank Fusion (`hybrid::rrf`) builder configuration was invalid.
+    #[error("invalid hybrid RRF configuration: {0}")]
+    InvalidRrfConfig(String),
+
+    /// A row-returning ParadeDB join query is missing a `LIMIT`.
+    #[error("row-returning ParadeDB join queries require a LIMIT for join pushdown")]
+    MissingJoinLimit,
+
+    /// A `JoinPushdown` configuration or join score weight was invalid.
+    #[error("invalid ParadeDB join pushdown configuration: {0}")]
+    InvalidJoinConfig(String),
+
+    /// Vector `ORDER BY` on a join used a tiebreaker from a different table than the vector column.
+    #[error(
+        "vector ORDER BY on a join must use tiebreakers from the vector table {vector_table:?}, got {tiebreak_table:?}"
+    )]
+    JoinVectorTiebreakTableMismatch {
+        /// Table owning the vector column.
+        vector_table: String,
+        /// Table owning the mismatched tiebreaker column.
+        tiebreak_table: String,
+    },
 }
