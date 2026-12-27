@@ -30,6 +30,8 @@
 
 use sea_orm::{ColumnTrait, EntityTrait};
 use sea_query::{Expr, Value};
+use sea_query_paradedb::hybrid::{self, RrfBuilder};
+use sea_query_paradedb::vector::IntoPdbVector;
 
 use crate::error::ValidationError;
 use crate::expr::{IntoPdbRhs, IntoPdbTermSet, ParadeDbExpr};
@@ -98,6 +100,36 @@ pub trait ParadeDbColumnExt: ColumnTrait {
     ) -> Result<Expr, ValidationError> {
         Expr::col((self.entity_name(), *self)).pdb_more_like_this_doc(doc, opts)
     }
+
+    /// Emits `("table"."col" <-> rhs)` (Euclidean / L2 vector distance).
+    fn l2_distance(&self, rhs: impl IntoPdbVector) -> Expr {
+        Expr::col((self.entity_name(), *self)).l2_distance(rhs)
+    }
+
+    /// Emits `("table"."col" <=> rhs)` (cosine vector distance).
+    fn cosine_distance(&self, rhs: impl IntoPdbVector) -> Expr {
+        Expr::col((self.entity_name(), *self)).cosine_distance(rhs)
+    }
+
+    /// Emits `("table"."col" <#> rhs)` (negative inner product vector distance).
+    fn inner_product(&self, rhs: impl IntoPdbVector) -> Expr {
+        Expr::col((self.entity_name(), *self)).inner_product(rhs)
+    }
+
+    /// Fallible version of [`Self::l2_distance`].
+    fn try_l2_distance(&self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).try_l2_distance(rhs)
+    }
+
+    /// Fallible version of [`Self::cosine_distance`].
+    fn try_cosine_distance(&self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).try_cosine_distance(rhs)
+    }
+
+    /// Fallible version of [`Self::inner_product`].
+    fn try_inner_product(&self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        Expr::col((self.entity_name(), *self)).try_inner_product(rhs)
+    }
 }
 
 impl<T: ColumnTrait> ParadeDbColumnExt for T {}
@@ -110,6 +142,11 @@ pub trait ParadeDbEntityExt: EntityTrait {
     /// Emits `"table" @@@ query`, qualified with `schema_name` when the entity sets one.
     fn pdb_search(query: impl Into<PdbQuery>) -> Expr {
         search::table_search(Self::default().table_ref(), query)
+    }
+
+    /// Starts a hybrid [`RrfBuilder`] pre-configured with this entity's table.
+    fn pdb_rrf() -> RrfBuilder {
+        hybrid::rrf().from(Self::default().table_ref())
     }
 }
 

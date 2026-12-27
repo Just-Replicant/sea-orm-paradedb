@@ -47,6 +47,7 @@
 pub mod column_ext;
 pub mod diagnostics;
 pub mod error;
+pub mod hybrid;
 #[cfg(feature = "migration")]
 pub mod migration;
 pub mod search_result;
@@ -58,11 +59,13 @@ pub use sea_orm_paradedb_macros as macros;
 pub use sea_orm_paradedb_macros::ParadeDbSearchResult;
 
 pub use sea_query_paradedb::{
-    MAX_BOOST_FACTOR, MAX_INDEX_COLUMNS, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN,
-    MAX_VECTOR_DIMENSIONS, MIN_BOOST_FACTOR, MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION,
-    VECTOR_ALLOW_SCALAR_PARTITION_SQL, VECTOR_RESET_SCALAR_PARTITION_SQL, ensure_pg_search_version,
-    expr, indexing, pg_search_version_meets_floor, proximity, query, range, scoring, search,
-    synonym, tokenizer, version,
+    DEFAULT_RRF_K, FN_AGG, FN_COMBINE_AGG, MAX_BOOST_FACTOR, MAX_FIELD_TOP_K_KEYS,
+    MAX_INDEX_COLUMNS, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN, MAX_VECTOR_DIMENSIONS,
+    MAX_VECTOR_TIEBREAKERS, MIN_BOOST_FACTOR, MIN_PG_SEARCH_VERSION, OP_COSINE_DISTANCE,
+    OP_INNER_PRODUCT, OP_L2_DISTANCE, TARGET_PG_SEARCH_VERSION, VECTOR_ALLOW_SCALAR_PARTITION_SQL,
+    VECTOR_RESET_SCALAR_PARTITION_SQL, agg, ensure_pg_search_version, expr, indexing, join,
+    pg_search_version_meets_floor, proximity, query, range, scoring, search, synonym, tokenizer,
+    vector, version,
 };
 
 pub use column_ext::{ParadeDbColumnExt, ParadeDbEntityExt};
@@ -72,10 +75,18 @@ pub use select_ext::{ParadeDbCheckedSelect, ParadeDbSelectExt};
 
 /// Common imports for ParadeDB lexical search, indexing, tokenizers, and migrations.
 pub mod prelude {
+    pub use crate::agg::{
+        Agg, AggExpr, AggOrder, AggregateVisibility, CardinalityAgg, CombineAggExpr,
+        DateHistogramAgg, FN_AGG, FN_COMBINE_AGG, HistogramAgg, PercentilesAgg, RangeAgg, TermsAgg,
+        TopHitsAgg, agg, agg_default, combine_agg, try_agg,
+    };
     pub use crate::column_ext::{ParadeDbColumnExt, ParadeDbEntityExt};
     pub use crate::diagnostics::{explain, version_info};
     pub use crate::error::{ParadeDbError, ValidationError};
     pub use crate::expr::{FuzzyOptions, IntoPdbRhs, IntoPdbTermSet, ParadeDbExpr};
+    pub use crate::hybrid::{
+        DEFAULT_RRF_K, RrfBranch, RrfBranchKind, RrfBuilder, execute_rrf, rrf,
+    };
     pub use crate::indexing::{
         CreatePgSearchExtensionStatement, MAX_INDEX_COLUMNS, MAX_VECTOR_DIMENSIONS, ParadeDbField,
         ParadeDbIndex, ParadeDbIndexAlterStatement, ParadeDbIndexCreateStatement,
@@ -83,6 +94,7 @@ pub mod prelude {
         VECTOR_ALLOW_SCALAR_PARTITION_SQL, VECTOR_RESET_SCALAR_PARTITION_SQL, VectorField,
         VectorMetric, VectorOpClass, pdb_vector_type,
     };
+    pub use crate::join::{JoinPushdown, JoinScoreOrder, JoinType, JoinVectorOrder};
     #[cfg(feature = "migration")]
     pub use crate::migration::{
         ParadeDbIndexStatus, ParadeDbSchemaManagerExt, create_index_concurrently,
@@ -120,6 +132,10 @@ pub mod prelude {
         NgramOptions, RecordOption, RegexPatternOptions, SimpleOptions, SourceCodeOptions,
         StandardTokenizerOptions, TokenChar, TokenFilters, Tokenizer, UnicodeWordsOptions,
         WhitespaceOptions,
+    };
+    pub use crate::vector::{
+        IntoPdbVector, MAX_FIELD_TOP_K_KEYS, MAX_VECTOR_TIEBREAKERS, OP_COSINE_DISTANCE,
+        OP_INNER_PRODUCT, OP_L2_DISTANCE, UnfilteredAnnShape, VectorRhs,
     };
     pub use crate::version::{
         MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION, ensure_pg_search_version,

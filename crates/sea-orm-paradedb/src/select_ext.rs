@@ -43,15 +43,21 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
     QuerySelect, Select,
 };
-use sea_query::Expr;
+use sea_query::{Expr, NullOrdering, Order};
 
+use crate::agg::{Agg, AggregateVisibility, validate_select_agg_visibility};
 use crate::column_ext::ParadeDbColumnExt;
 use crate::error::{ParadeDbError, ValidationError};
+use crate::indexing::VectorMetric;
+use crate::join;
 use crate::search::{
     self, SnippetOptions, SnippetPositionsOptions, SnippetsOptions, validate_result_alias,
     validate_select_for_score, validate_select_for_snippet, validate_select_limit,
 };
 use crate::search_result::{ParadeDbProjection, ParadeDbSearchResult};
+use crate::vector::{
+    self, IntoPdbVector, MAX_VECTOR_TIEBREAKERS, UnfilteredAnnShape, validate_no_score_and_vector,
+};
 
 /// A SeaORM [`Select`] whose ParadeDB scoring, snippet, and `LIMIT` rules have already
 /// been validated.
@@ -228,6 +234,84 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         text_col: E::Column,
         projection: ParadeDbProjection,
     ) -> Result<Self, ValidationError>;
+
+    /// Adds a standalone `pdb.agg($1[, visibility]) AS "alias"` projection and validates
+    /// that every `pdb.agg` in the query shares the same visibility mode.
+    fn pdb_agg_as(
+        self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError>;
+
+    /// Adds a window facet `pdb.agg('...', ...) OVER () AS "alias"` projection and validates
+    /// that every `pdb.agg` in the query shares the same visibility mode.
+    fn pdb_agg_over_as(
+        self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError>;
+
+    /// Adds a grouped cross-group facet `pdb.combine_agg(pdb.agg(...)) OVER () AS "alias"`.
+    ///
+    /// Rejects `filter` JSON aggregates ([`ValidationError::CombineAggRejectsFilter`]) and
+    /// mixed visibility modes ([`ValidationError::MixedAggregateVisibility`]).
+    fn pdb_combine_agg_over_as(
+        self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError>;
+
+    /// Adds a vector distance expression `("table"."col" <op> rhs) AS "alias"` to the `SELECT` list.
+    ///
+    /// Rejects mixing with `pdb.score(...)` ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
+    fn pdb_select_distance(
+        self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        alias: &str,
+    ) -> Result<Self, ValidationError>;
+
+    /// Emits `ORDER BY ("table"."col" <op> rhs) ASC NULLS LAST`.
+    ///
+    /// Rejects mixing with `pdb.score(...)` ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
+    fn pdb_order_by_distance(
+        self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+    ) -> Result<Self, ValidationError>;
+
+    /// Emits `ORDER BY ("table"."col" <op> rhs) ASC NULLS LAST, <tiebreaks ASC...>`.
+    ///
+    /// Enforces ParadeDB's maximum of 4 tiebreakers and rejects score+vector combinations.
+    fn pdb_order_by_distance_with_tiebreaks<I>(
+        self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        tiebreaks: I,
+    ) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = E::Column>;
+
+    /// Configures an unfiltered nearest-neighbor (ANN) query in either
+    /// [`UnfilteredAnnShape::NoWhere`] or [`UnfilteredAnnShape::PdbAll`] shape.
+    fn pdb_unfiltered_ann(
+        self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        key: E::Column,
+        shape: UnfilteredAnnShape,
+        limit: u64,
+    ) -> Result<Self, ValidationError>;
+
+    /// Validates that a row-returning ParadeDB join query has a top-level `LIMIT`.
+    fn pdb_join_require_limit(self) -> Result<Self, ValidationError>;
 
     /// Sets a top-level `LIMIT` and then runs [`Self::pdb_require_limit`].
     fn pdb_limit(self, n: u64) -> Result<Self, ValidationError>;
@@ -412,8 +496,16 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         text_col: E::Column,
         projection: ParadeDbProjection,
     ) -> Result<Self, ValidationError> {
-        if R::pdb_distance_alias().is_some() {
-            return Err(ValidationError::UnsupportedSearchProjection("distance"));
+        if let Some(alias) = R::pdb_distance_alias() {
+            if R::pdb_score_alias().is_some() || R::pdb_explain_score_alias().is_some() {
+                return Err(ValidationError::ScoreAndVectorOrderUnsupported);
+            }
+            let dist_expr = projection
+                .distance
+                .ok_or(ValidationError::UnsupportedSearchProjection("distance"))?;
+            validate_result_alias(alias)?;
+            self = self.expr_as(dist_expr, alias);
+            validate_no_score_and_vector(QuerySelect::query(&mut self))?;
         }
         if let Some(alias) = R::pdb_score_alias() {
             self = self.pdb_select_score(key, alias)?;
@@ -431,6 +523,119 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
             self =
                 self.pdb_snippet_positions_json_as(text_col, alias, projection.snippet_positions)?;
         }
+        Ok(self)
+    }
+
+    fn pdb_agg_as(
+        mut self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError> {
+        validate_result_alias(alias)?;
+        let expr = search::try_agg(spec, visibility)?.try_into_expr()?;
+        self = self.expr_as(expr, alias);
+        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_agg_over_as(
+        mut self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError> {
+        validate_result_alias(alias)?;
+        let expr = search::try_agg(spec, visibility)?.try_over()?;
+        self = self.expr_as(expr, alias);
+        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_combine_agg_over_as(
+        mut self,
+        spec: impl Into<Agg>,
+        visibility: AggregateVisibility,
+        alias: &str,
+    ) -> Result<Self, ValidationError> {
+        validate_result_alias(alias)?;
+        let inner = search::try_agg(spec, visibility)?;
+        let expr = search::combine_agg(inner)?.try_over()?;
+        self = self.expr_as(expr, alias);
+        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_select_distance(
+        mut self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        alias: &str,
+    ) -> Result<Self, ValidationError> {
+        validate_result_alias(alias)?;
+        let expr = vector::distance((col.entity_name(), col), metric, rhs)?;
+        self = self.expr_as(expr, alias);
+        validate_no_score_and_vector(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_order_by_distance(
+        self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+    ) -> Result<Self, ValidationError> {
+        self.pdb_order_by_distance_with_tiebreaks(col, metric, rhs, std::iter::empty())
+    }
+
+    fn pdb_order_by_distance_with_tiebreaks<I>(
+        mut self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        tiebreaks: I,
+    ) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = E::Column>,
+    {
+        let tiebreaks: Vec<E::Column> = tiebreaks.into_iter().collect();
+        if tiebreaks.len() > MAX_VECTOR_TIEBREAKERS {
+            return Err(ValidationError::TooManyVectorTiebreakers {
+                count: tiebreaks.len(),
+                max: MAX_VECTOR_TIEBREAKERS,
+            });
+        }
+        let dist = vector::distance((col.entity_name(), col), metric, rhs)?;
+        self = self.order_by_with_nulls(dist, Order::Asc, NullOrdering::Last);
+        for tb in tiebreaks {
+            self = self.order_by_asc(tb);
+        }
+        validate_no_score_and_vector(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_unfiltered_ann(
+        mut self,
+        col: E::Column,
+        metric: VectorMetric,
+        rhs: impl IntoPdbVector,
+        key: E::Column,
+        shape: UnfilteredAnnShape,
+        limit: u64,
+    ) -> Result<Self, ValidationError> {
+        if limit == 0 {
+            return Err(ValidationError::MissingVectorLimit);
+        }
+        if shape == UnfilteredAnnShape::PdbAll {
+            self = self.pdb_all(key);
+        }
+        self = self.pdb_order_by_distance_with_tiebreaks(col, metric, rhs, [key])?;
+        self.pdb_limit(limit)
+    }
+
+    fn pdb_join_require_limit(mut self) -> Result<Self, ValidationError> {
+        join::require_limit(QuerySelect::query(&mut self))?;
         Ok(self)
     }
 

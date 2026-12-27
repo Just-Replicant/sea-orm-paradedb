@@ -35,6 +35,7 @@
 use sea_orm::FromQueryResult;
 
 use crate::search::{SnippetOptions, SnippetPositionsOptions, SnippetsOptions};
+use sea_query::Expr;
 
 /// Marks a [`FromQueryResult`] type that carries ParadeDB search projections.
 ///
@@ -75,7 +76,7 @@ pub trait ParadeDbSearchResult: FromQueryResult {
 }
 
 /// Options used by [`crate::select_ext::ParadeDbSelectExt::pdb_project`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParadeDbProjection {
     /// Options for `pdb.snippet` when the result type marks a snippet field.
     pub snippet: SnippetOptions,
@@ -83,6 +84,8 @@ pub struct ParadeDbProjection {
     pub snippets: SnippetsOptions,
     /// Options for `pdb.snippet_positions` when the result type marks a positions field.
     pub snippet_positions: SnippetPositionsOptions,
+    /// Optional vector distance expression projected when the result type marks `#[paradedb(distance)]`.
+    pub distance: Option<Expr>,
 }
 
 impl ParadeDbProjection {
@@ -104,6 +107,13 @@ impl ParadeDbProjection {
     #[must_use]
     pub fn snippet_positions(mut self, snippet_positions: SnippetPositionsOptions) -> Self {
         self.snippet_positions = snippet_positions;
+        self
+    }
+
+    /// Sets the vector distance expression projected for `#[paradedb(distance)]`.
+    #[must_use]
+    pub fn distance(mut self, distance: Expr) -> Self {
+        self.distance = Some(distance);
         self
     }
 }
