@@ -1,0 +1,55 @@
+name: Nightly Matrix
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  live-matrix:
+    name: PG ${{ matrix.postgres-version }} / Rust ${{ matrix.rust-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres-version: ["15", "16", "17", "18", "19"]
+        rust-version: ["1.94", "stable"]
+    services:
+      paradedb:
+        image: paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@${{ matrix.rust-version }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Record ParadeDB image digest
+        run: docker image inspect paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }} --format '{{index .RepoDigests 0}}'
+      - name: Run workspace unit, snapshot, and doc tests
+        run: |
+          cargo test --workspace --all-features
+          cargo test --workspace --all-features --doc
+      - name: Run live ParadeDB integration and EXPLAIN pushdown tests
+        env:
+          PARADEDB_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+          PARADEDB_REQUIRE_FLOOR: "1"
+        run: |
+          cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
+          cargo run -p sea-orm-paradedb --example mock_items_search --all-features
