@@ -19,6 +19,27 @@
 //!     .unwrap();
 //! assert!(sql.contains("USING paradedb"));
 //! ```
+//!
+//! # Scoring and highlighting
+//!
+//! ```
+//! use sea_orm_paradedb::expr::ParadeDbExpr;
+//! use sea_orm_paradedb::search::{self, SnippetOptions};
+//! use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query};
+//!
+//! let snippet = search::snippet("description", SnippetOptions::default().max_num_chars(120)).unwrap();
+//! let (sql, _) = Query::select()
+//!     .column(Alias::new("id"))
+//!     .expr_as(search::score("id"), Alias::new("score"))
+//!     .expr_as(snippet, Alias::new("snippet"))
+//!     .from(Alias::new("mock_items"))
+//!     .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+//!     .order_by_expr(search::score("id"), Order::Desc)
+//!     .limit(10)
+//!     .build(PostgresQueryBuilder);
+//! assert!(sql.contains("pdb.score"));
+//! assert!(sql.contains("pdb.snippet"));
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,7 +67,7 @@ pub use sea_query_paradedb::{
 
 pub use column_ext::{ParadeDbColumnExt, ParadeDbEntityExt};
 pub use error::{ParadeDbError, ValidationError, validation_to_db_err};
-pub use search_result::{ParadeDbProjection, ParadeDbSearchResult as ParadeDbSearchResultFields};
+pub use search_result::{ParadeDbProjection, ParadeDbSearchResult};
 pub use select_ext::{ParadeDbCheckedSelect, ParadeDbSelectExt};
 
 /// Common imports for ParadeDB lexical search, indexing, tokenizers, and migrations.
@@ -105,5 +126,5 @@ pub mod prelude {
         pg_search_version_meets_floor,
     };
     #[cfg(feature = "macros")]
-    pub use sea_orm_paradedb_macros::ParadeDbSearchResult as DeriveParadeDbSearchResult;
+    pub use sea_orm_paradedb_macros::ParadeDbSearchResult;
 }

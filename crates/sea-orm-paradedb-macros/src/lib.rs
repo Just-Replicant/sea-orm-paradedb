@@ -10,7 +10,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
-/// Derives [`sea_orm_paradedb::search_result::ParadeDbSearchResult`] for a named struct.
+/// Derives `sea_orm_paradedb::search_result::ParadeDbSearchResult` for a named struct.
 ///
 /// Mark projection fields with one of:
 ///
@@ -24,8 +24,15 @@ use syn::{Data, DeriveInput, Fields, parse_macro_input};
 /// The generated aliases are the Rust field names. Use
 /// `ParadeDbSelectExt::pdb_project` to select those aliases automatically.
 ///
+/// This crate cannot depend on `sea-orm-paradedb`, so the compiling example lives
+/// on [`sea_orm_paradedb::search_result`](https://docs.rs/sea-orm-paradedb/latest/sea_orm_paradedb/search_result/).
+/// Enable the parent crate with the `macros` feature:
+///
 /// ```ignore
-/// #[derive(Clone, Debug, sea_orm::FromQueryResult, ParadeDbSearchResult)]
+/// use sea_orm::FromQueryResult;
+/// use sea_orm_paradedb::ParadeDbSearchResult;
+///
+/// #[derive(Clone, Debug, FromQueryResult, ParadeDbSearchResult)]
 /// struct ItemHit {
 ///     id: i32,
 ///     description: String,

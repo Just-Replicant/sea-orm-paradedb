@@ -1,4 +1,36 @@
 //! Mapping helpers for ParadeDB score, snippet, and distance result columns.
+//!
+//! ```
+//! use sea_orm_paradedb::search_result::ParadeDbProjection;
+//! use sea_orm_paradedb::search::SnippetOptions;
+//!
+//! let projection = ParadeDbProjection::default()
+//!     .snippet(SnippetOptions::default().start_tag("<mark>").end_tag("</mark>").max_num_chars(120));
+//! assert_eq!(projection.snippet.max_num_chars, Some(120));
+//! ```
+//!
+//! Enable the `macros` feature to derive [`ParadeDbSearchResult`] from field attributes.
+//! The derive and the trait share the name `ParadeDbSearchResult` and occupy different
+//! Rust namespaces, so one import brings both into scope:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use sea_orm::FromQueryResult;
+//! use sea_orm_paradedb::ParadeDbSearchResult;
+//!
+//! #[derive(Clone, Debug, FromQueryResult, ParadeDbSearchResult)]
+//! struct ItemHit {
+//!     id: i32,
+//!     #[paradedb(score)]
+//!     score: f32,
+//!     #[paradedb(snippet)]
+//!     snippet: Option<String>,
+//! }
+//!
+//! assert_eq!(ItemHit::pdb_score_alias(), Some("score"));
+//! assert_eq!(ItemHit::pdb_snippet_alias(), Some("snippet"));
+//! # }
+//! ```
 
 use sea_orm::FromQueryResult;
 

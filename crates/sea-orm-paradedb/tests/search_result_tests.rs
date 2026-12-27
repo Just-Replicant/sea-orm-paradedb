@@ -2,11 +2,10 @@
 
 use sea_orm::entity::prelude::*;
 use sea_orm::{DbBackend, FromQueryResult, QueryFilter, QuerySelect, QueryTrait};
-use sea_orm_paradedb::ParadeDbSearchResult as DeriveParadeDbSearchResult;
+use sea_orm_paradedb::ParadeDbSearchResult;
 use sea_orm_paradedb::prelude::*;
-use sea_orm_paradedb::search_result::ParadeDbSearchResult;
 
-#[derive(Clone, Debug, FromQueryResult, DeriveParadeDbSearchResult)]
+#[derive(Clone, Debug, FromQueryResult, ParadeDbSearchResult)]
 struct ItemHit {
     id: i32,
     description: String,
@@ -67,7 +66,7 @@ mod mock_items {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-#[derive(Clone, Debug, FromQueryResult, DeriveParadeDbSearchResult)]
+#[derive(Clone, Debug, FromQueryResult, ParadeDbSearchResult)]
 struct DistanceHit {
     id: i32,
     #[paradedb(distance)]
