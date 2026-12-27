@@ -408,7 +408,7 @@ async fn diagnostics_async_helpers_with_mock_postgres() {
                 row(vec![("QUERY PLAN", Value::from("        Scores: true"))]),
                 row(vec![(
                     "QUERY PLAN",
-                    Value::from("        TopKScanExecState"),
+                    Value::from("        Exec Method: TopKScanExecState"),
                 )]),
             ],
         ])

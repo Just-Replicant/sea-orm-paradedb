@@ -73,6 +73,26 @@ async fn prepare(db: &sea_orm::DatabaseConnection) -> String {
     version
 }
 
+fn require_floor() -> bool {
+    std::env::var("PARADEDB_REQUIRE_FLOOR").ok().as_deref() == Some("1")
+}
+
+/// Document-form `pdb.more_like_this` is part of the 0.28.1+ contract.
+/// Local instances below the floor skip only that query unless CI requires the floor.
+fn allow_more_like_this_document(version: &str) -> bool {
+    if pg_search_version_meets_floor(version) {
+        return true;
+    }
+    assert!(
+        !require_floor(),
+        "expected pg_search >= {MIN_PG_SEARCH_VERSION}, got {version}"
+    );
+    eprintln!(
+        "skipping pdb.more_like_this(document) live check: pg_search {version} is below {MIN_PG_SEARCH_VERSION}"
+    );
+    false
+}
+
 async fn reset_items_table(db: &sea_orm::DatabaseConnection, table: &str) {
     db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
         .await
@@ -470,10 +490,16 @@ async fn live_pg17_drop_invalid_index_helper_is_noop_when_valid() {
 async fn live_pg17_pg_search_meets_floor() {
     let db = connect().await;
     let version = prepare(&db).await;
-    assert!(
-        pg_search_version_meets_floor(&version),
-        "expected pg_search >= {MIN_PG_SEARCH_VERSION}, got {version}"
-    );
+    if !pg_search_version_meets_floor(&version) {
+        assert!(
+            !require_floor(),
+            "expected pg_search >= {MIN_PG_SEARCH_VERSION}, got {version}"
+        );
+        eprintln!(
+            "pg_search {version} is below the library floor {MIN_PG_SEARCH_VERSION}; set PARADEDB_REQUIRE_FLOOR=1 to fail this check"
+        );
+        return;
+    }
     ensure_pg_search_ready(&db).await.unwrap();
 }
 
@@ -514,7 +540,7 @@ async fn live_pg17_phase2_lexical_search_roundtrip() {
     let manager = SchemaManager::new(&db);
     let table = "phase2_search_items";
     let syn_table = "phase2_synonyms";
-    prepare(&db).await;
+    let version = prepare(&db).await;
 
     manager
         .drop_paradedb_index("phase2_search_idx", true)
@@ -667,15 +693,6 @@ async fn live_pg17_phase2_lexical_search_roundtrip() {
                 .pdb_more_like_this_id(
                     1_i32,
                     MoreLikeThisOptions::default().fields(["description"]),
-                )
-                .unwrap(),
-            1_i64,
-        ),
-        (
-            Expr::col(MockItems::Id)
-                .pdb_more_like_this_doc(
-                    &serde_json::json!({"description": "running shoes"}),
-                    MoreLikeThisOptions::default(),
                 )
                 .unwrap(),
             1_i64,
@@ -859,6 +876,24 @@ async fn live_pg17_phase2_lexical_search_roundtrip() {
         assert_eq!(cnt, expected, "phase2 query {idx}");
     }
 
+    if allow_more_like_this_document(&version) {
+        let stmt = count_for(
+            Expr::col(MockItems::Id)
+                .pdb_more_like_this_doc(
+                    &serde_json::json!({"description": "running shoes"}),
+                    MoreLikeThisOptions::default(),
+                )
+                .unwrap(),
+        );
+        let row = db
+            .query_one_raw(stmt)
+            .await
+            .unwrap_or_else(|err| panic!("phase2 more_like_this document query failed: {err}"))
+            .unwrap();
+        let cnt: i64 = row.try_get_by_index(0).unwrap();
+        assert_eq!(cnt, 1, "phase2 more_like_this document query");
+    }
+
     let (explain_sql, explain_vals) = Query::select()
         .column(MockItems::Id)
         .from(Alias::new(table))
@@ -1012,6 +1047,11 @@ async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
     let positions_json: serde_json::Value = rows[0].try_get("", "positions").unwrap();
     let positions = search::decode_snippet_positions(&positions_json).unwrap();
     assert!(!positions.is_empty());
+    let explain_json: serde_json::Value = rows[0].try_get("", "explain").unwrap();
+    assert!(
+        explain_json.is_object() || explain_json.is_array() || explain_json.is_string(),
+        "expected pdb.explain_score JSON, got {explain_json}"
+    );
 
     live_phase3_select_ext_roundtrip(&db, table).await;
 
@@ -1075,7 +1115,81 @@ async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
         .unwrap();
     let _ = diagnostics::index_layer_info(&db).await.unwrap();
 
+    live_phase3_synonym_and_vector_diagnostics(&db, &manager, table).await;
+
+    manager
+        .drop_paradedb_index("phase3_vector_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_paradedb_index("phase3_syn_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_synonym_table(SynonymTableDropStatement::new("phase3_synonyms").if_exists())
+        .await
+        .unwrap();
     db.execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+        .await
+        .unwrap();
+}
+
+async fn live_phase3_synonym_and_vector_diagnostics(
+    db: &sea_orm::DatabaseConnection,
+    manager: &SchemaManager<'_>,
+    table: &str,
+) {
+    use sea_orm_paradedb::diagnostics;
+    use sea_orm_paradedb::indexing::{Quantization, VectorField, VectorMetric};
+
+    manager
+        .create_synonym_table(SynonymTableCreateStatement::new("phase3_synonyms").if_not_exists())
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "INSERT INTO phase3_synonyms (rule) VALUES ('sneakers => running shoes')",
+    )
+    .await
+    .unwrap();
+    manager
+        .create_synonym_index(SynonymIndexCreateStatement::new(
+            "phase3_syn_idx",
+            "phase3_synonyms",
+        ))
+        .await
+        .unwrap();
+    let expansion = diagnostics::synonym_expansion(db, "phase3_syn_idx", "sneakers")
+        .await
+        .unwrap();
+    assert!(
+        !expansion.is_empty(),
+        "expected pdb.synonym_expansion rows for sneakers"
+    );
+
+    let vector_idx = ParadeDbIndex::create("phase3_vector_idx")
+        .on(table.to_owned())
+        .key(MockItems::Id)
+        .field(ParadeDbField::col(MockItems::Description))
+        .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
+        .quantization(Quantization::disabled());
+    manager.create_paradedb_index(vector_idx).await.unwrap();
+    assert_index_ready(db, "phase3_vector_idx").await;
+
+    let dims = diagnostics::vector_dims(db, "[1,2,3,4,5,6,7,8]")
+        .await
+        .unwrap();
+    assert_eq!(dims, 8);
+    let _ = diagnostics::vector_info(db, "phase3_vector_idx", "embedding")
+        .await
+        .unwrap();
+    let config = diagnostics::vector_config(db, "phase3_vector_idx", "embedding")
+        .await
+        .unwrap();
+    assert!(!config.is_empty());
+    let _ = diagnostics::vector_clusters(db, "phase3_vector_idx", "embedding")
+        .await
+        .unwrap();
+    let _ = diagnostics::vector_estimator_info(db, "phase3_vector_idx", "embedding", None)
         .await
         .unwrap();
 }
@@ -1185,4 +1299,208 @@ async fn live_phase3_select_ext_roundtrip(db: &sea_orm::DatabaseConnection, tabl
     assert!(!positions.is_empty());
     assert!(hits[0].id > 0);
     assert!(!hits[0].description.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires a live ParadeDB PostgreSQL instance (set PARADEDB_TEST_URL)"]
+async fn live_pg17_phase4_explain_pushdown_assertions() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::diagnostics::{self, ExplainFormat, ExplainOptions};
+    use sea_orm_paradedb::expr::ParadeDbExpr;
+    use sea_orm_paradedb::search;
+    use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+
+    let db = connect().await;
+    let _version = prepare(&db).await;
+    let manager = SchemaManager::new(&db);
+
+    let full_table = "phase4_pushdown_items";
+    let partial_table = "phase4_partial_items";
+    let full_idx = "phase4_pushdown_idx";
+    let partial_idx = "phase4_partial_idx";
+
+    for tbl in [full_table, partial_table] {
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{tbl}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            r#"CREATE TABLE "{tbl}" (
+                id INT PRIMARY KEY,
+                description TEXT NOT NULL,
+                in_stock BOOLEAN NOT NULL
+            )"#
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO "{tbl}" (id, description, in_stock) VALUES
+                (1, 'lightweight running shoes for marathon training', true),
+                (2, 'trail running shoes with rugged grip', true),
+                (3, 'waterproof hiking boots for winter trails', false),
+                (4, 'ergonomic mechanical keyboard for developers', true),
+                (5, 'vintage leather boots', false)"#
+        ))
+        .await
+        .unwrap();
+    }
+
+    // 1. Full index: assert ParadeDB Base Scan, TopKScanExecState, and Scores: true.
+    let create_full = ParadeDbIndex::create(full_idx)
+        .on(full_table)
+        .key("id")
+        .field(
+            ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                SimpleOptions::default().stemmer("english"),
+            )),
+        )
+        .field(ParadeDbField::col("in_stock"));
+    manager.create_paradedb_index(create_full).await.unwrap();
+    assert_index_ready(&db, full_idx).await;
+
+    let (lexical_sql, lexical_vals) = Query::select()
+        .columns([Alias::new("id"), Alias::new("description")])
+        .from(Alias::new(full_table))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+        .build(PostgresQueryBuilder);
+    let lexical_stmt =
+        Statement::from_sql_and_values(DbBackend::Postgres, lexical_sql, lexical_vals);
+    let lexical_plan = diagnostics::explain_with(
+        &db,
+        lexical_stmt.clone(),
+        ExplainOptions::default().analyze(true).verbose(true),
+    )
+    .await
+    .unwrap();
+    lexical_plan
+        .assert_paradedb_pushdown()
+        .expect("lexical search must push down to ParadeDB Base Scan");
+    assert!(
+        lexical_plan.uses_paradedb_base_scan(),
+        "expected ParadeDB Base Scan, got:\n{}",
+        lexical_plan.text()
+    );
+
+    let json_plan = diagnostics::explain_with(
+        &db,
+        lexical_stmt.clone(),
+        ExplainOptions::default()
+            .verbose(true)
+            .format(ExplainFormat::Json),
+    )
+    .await
+    .unwrap();
+    json_plan
+        .assert_paradedb_pushdown()
+        .expect("JSON EXPLAIN must also report ParadeDB Base Scan pushdown");
+    assert!(
+        json_plan.uses_paradedb_base_scan(),
+        "expected JSON ParadeDB Base Scan, got:\n{}",
+        json_plan.text()
+    );
+
+    let (topk_sql, topk_vals) = Query::select()
+        .column(Alias::new("id"))
+        .expr_as(search::score(Alias::new("id")), Alias::new("score"))
+        .from(Alias::new(full_table))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+        .order_by_expr(search::score(Alias::new("id")), sea_query::Order::Desc)
+        .order_by(Alias::new("id"), sea_query::Order::Asc)
+        .limit(5)
+        .build(PostgresQueryBuilder);
+    let topk_stmt = Statement::from_sql_and_values(DbBackend::Postgres, topk_sql, topk_vals);
+    let topk_plan = diagnostics::explain_with(
+        &db,
+        topk_stmt.clone(),
+        ExplainOptions::default().analyze(true).verbose(true),
+    )
+    .await
+    .unwrap();
+    topk_plan
+        .assert_top_k_pushdown()
+        .expect("Top-K BM25 query must use TopKScanExecState");
+    topk_plan
+        .assert_scores_enabled()
+        .expect("Top-K BM25 query must report Scores: true");
+
+    let json_topk_plan = diagnostics::explain_with(
+        &db,
+        topk_stmt,
+        ExplainOptions::default()
+            .verbose(true)
+            .format(ExplainFormat::Json),
+    )
+    .await
+    .unwrap();
+    json_topk_plan
+        .assert_top_k_pushdown()
+        .expect("JSON EXPLAIN must report Top-K pushdown");
+    json_topk_plan
+        .assert_scores_enabled()
+        .expect("JSON EXPLAIN must report Scores: true");
+
+    // 2. Partial index: repeating WHERE in_stock = true pushes down; omitting it falls back to Seq Scan.
+    let create_partial = ParadeDbIndex::create(partial_idx)
+        .on(partial_table)
+        .key("id")
+        .field(
+            ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                SimpleOptions::default().stemmer("english"),
+            )),
+        )
+        .and_where(Expr::col(Alias::new("in_stock")).eq(true));
+    manager.create_paradedb_index(create_partial).await.unwrap();
+    assert_index_ready(&db, partial_idx).await;
+
+    let (matching_sql, matching_vals) = Query::select()
+        .column(Alias::new("id"))
+        .from(Alias::new(partial_table))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+        .and_where(Expr::col(Alias::new("in_stock")).eq(true))
+        .build(PostgresQueryBuilder);
+    let matching_stmt =
+        Statement::from_sql_and_values(DbBackend::Postgres, matching_sql, matching_vals);
+    let matching_plan =
+        diagnostics::explain_with(&db, matching_stmt, ExplainOptions::default().verbose(true))
+            .await
+            .unwrap();
+    matching_plan
+        .assert_paradedb_pushdown()
+        .expect("partial-index query repeating WHERE in_stock = true must push down");
+
+    let (missing_pred_sql, missing_pred_vals) = Query::select()
+        .column(Alias::new("id"))
+        .from(Alias::new(partial_table))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("running shoes"))
+        .build(PostgresQueryBuilder);
+    let missing_pred_stmt =
+        Statement::from_sql_and_values(DbBackend::Postgres, missing_pred_sql, missing_pred_vals);
+    let missing_pred_plan = diagnostics::explain_with(
+        &db,
+        missing_pred_stmt,
+        ExplainOptions::default().verbose(true),
+    )
+    .await
+    .unwrap();
+    assert!(
+        missing_pred_plan.assert_paradedb_pushdown().is_err(),
+        "partial-index query omitting WHERE in_stock = true must NOT push down, got:\n{}",
+        missing_pred_plan.text()
+    );
+    assert!(
+        missing_pred_plan.uses_seq_scan(),
+        "expected Seq Scan fallback when partial-index predicate is omitted, got:\n{}",
+        missing_pred_plan.text()
+    );
+
+    manager.drop_paradedb_index(full_idx, true).await.unwrap();
+    manager
+        .drop_paradedb_index(partial_idx, true)
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{full_table}\" CASCADE"))
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{partial_table}\" CASCADE"))
+        .await
+        .unwrap();
 }

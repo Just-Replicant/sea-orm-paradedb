@@ -11,6 +11,20 @@
 //! - [`verify_index`] and [`verify_all_indexes`] run operator integrity scans.
 //! - [`merge_lock_garbage_collect`] requires table `MAINTAIN` on PostgreSQL 17+ (including
 //!   `pg_maintain`) or table ownership on older PostgreSQL versions.
+//!
+//! ```
+//! use sea_orm_paradedb::diagnostics::ExplainPlan;
+//!
+//! let plan = ExplainPlan {
+//!     lines: vec![
+//!         "Custom Scan (ParadeDB Base Scan) on mock_items".into(),
+//!         "  Exec Method: TopKScanExecState".into(),
+//!         "  Scores: true".into(),
+//!     ],
+//! };
+//! plan.assert_top_k_pushdown().unwrap();
+//! plan.assert_scores_enabled().unwrap();
+//! ```
 
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, QueryResult, Statement};
 use sea_query_paradedb::diagnostics as sql;
@@ -132,6 +146,22 @@ pub struct StorageInfoRow {
 }
 
 /// Plan lines returned by [`explain`] / [`explain_with`].
+///
+/// ```
+/// use sea_orm_paradedb::diagnostics::ExplainPlan;
+///
+/// let plan = ExplainPlan {
+///     lines: vec![
+///         "Limit  (cost=1.00..1.50 rows=5 width=40)".to_string(),
+///         "  ->  Custom Scan (ParadeDB Base Scan) on mock_items".to_string(),
+///         "        Exec Method: TopKScanExecState".to_string(),
+///         "        Scores: true".to_string(),
+///     ],
+/// };
+/// assert!(plan.assert_paradedb_pushdown().is_ok());
+/// assert!(plan.assert_top_k_pushdown().is_ok());
+/// assert!(plan.assert_scores_enabled().is_ok());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplainPlan {
     /// Ordered `QUERY PLAN` lines returned by PostgreSQL.
@@ -145,30 +175,179 @@ impl ExplainPlan {
         self.lines.join("\n")
     }
 
-    /// Returns `true` if the plan contains a ParadeDB `Custom Scan`.
+    /// Returns `true` if the plan contains a ParadeDB `Custom Scan` node
+    /// (such as `Custom Scan (ParadeDB Base Scan)` or `ParadeDB Join Scan`).
+    ///
+    /// Accepts both PostgreSQL `EXPLAIN` TEXT and `FORMAT JSON` output.
     #[must_use]
     pub fn uses_paradedb_scan(&self) -> bool {
-        self.lines.iter().any(|l| l.contains("Custom Scan"))
+        self.uses_paradedb_base_scan() || self.uses_paradedb_join_scan()
+    }
+
+    /// Returns `true` if the plan contains `ParadeDB Base Scan`.
+    ///
+    /// Matches TEXT (`Custom Scan (ParadeDB Base Scan)`) and JSON
+    /// (`"Custom Plan Provider": "ParadeDB Base Scan"`) plans.
+    #[must_use]
+    pub fn uses_paradedb_base_scan(&self) -> bool {
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Custom Plan Provider", "ParadeDB Base Scan")
+                || json_tree_contains(&json, "ParadeDB Base Scan");
+        }
+        self.text_contains("ParadeDB Base Scan")
+    }
+
+    /// Returns `true` if the plan contains `ParadeDB Join Scan`.
+    #[must_use]
+    pub fn uses_paradedb_join_scan(&self) -> bool {
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Custom Plan Provider", "ParadeDB Join Scan")
+                || json_tree_contains(&json, "ParadeDB Join Scan");
+        }
+        self.text_contains("ParadeDB Join Scan")
+    }
+
+    /// Returns `true` if the plan contains a PostgreSQL `Seq Scan` fallback.
+    ///
+    /// Matches TEXT (`Seq Scan on ...`) and JSON (`"Node Type": "Seq Scan"`) plans.
+    #[must_use]
+    pub fn uses_seq_scan(&self) -> bool {
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Node Type", "Seq Scan");
+        }
+        self.lines.iter().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("Seq Scan") || trimmed.contains("Seq Scan on")
+        })
     }
 
     /// Returns `true` if the plan indicates ParadeDB Top-K pushdown.
+    ///
+    /// Matches TEXT (`Exec Method: TopKScanExecState`) and JSON
+    /// (`"Exec Method": "TopKScanExecState"`) plans. Older plans that used
+    /// `Execution` are still accepted.
     #[must_use]
     pub fn uses_top_k(&self) -> bool {
-        self.lines.iter().any(|l| {
-            l.contains("TopK")
-                || l.contains("Top-K")
-                || l.contains("ParadeDB TopK")
-                || l.contains("TopKScanExecState")
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Exec Method", "TopKScanExecState")
+                || json_tree_has_string(&json, "Execution", "TopKScanExecState")
+                || json_tree_contains(&json, "TopKScanExecState")
+                || json_tree_contains(&json, "ParadeDB TopK");
+        }
+        self.lines.iter().any(|line| {
+            line.contains("TopKScanExecState")
+                || line.contains("ParadeDB TopK")
+                || line.contains("Exec Method: TopK")
         })
     }
 
     /// Returns `true` if the plan reports `Scores: true` on a ParadeDB scan.
     #[must_use]
     pub fn scores_enabled(&self) -> bool {
-        self.lines.iter().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.contains("scores: true") || lower.contains("\"scores\": true")
-        })
+        if let Some(json) = self.parsed_json() {
+            return json_tree_scores_true(&json);
+        }
+        self.lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("scores: true"))
+    }
+
+    fn text_contains(&self, needle: &str) -> bool {
+        self.lines.iter().any(|line| line.contains(needle))
+    }
+
+    fn parsed_json(&self) -> Option<serde_json::Value> {
+        let text = self.text();
+        let trimmed = text.trim();
+        if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    }
+
+    /// Asserts that the plan pushed down to a ParadeDB custom scan without falling
+    /// back to a PostgreSQL `Seq Scan`.
+    pub fn assert_paradedb_pushdown(&self) -> Result<(), String> {
+        if self.uses_seq_scan() {
+            return Err(format!(
+                "expected ParadeDB Custom Scan pushdown, but plan fell back to Seq Scan:\n{}",
+                self.text()
+            ));
+        }
+        if !self.uses_paradedb_scan() {
+            return Err(format!(
+                "expected ParadeDB Custom Scan in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Asserts ParadeDB pushdown with Top-K execution (`TopKScanExecState`).
+    pub fn assert_top_k_pushdown(&self) -> Result<(), String> {
+        self.assert_paradedb_pushdown()?;
+        if !self.uses_top_k() {
+            return Err(format!(
+                "expected Top-K pushdown (TopKScanExecState) in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Asserts ParadeDB pushdown with BM25 scoring enabled (`Scores: true`).
+    pub fn assert_scores_enabled(&self) -> Result<(), String> {
+        self.assert_paradedb_pushdown()?;
+        if !self.scores_enabled() {
+            return Err(format!(
+                "expected Scores: true in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn json_tree_has_string(value: &serde_json::Value, key: &str, expected: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get(key).and_then(serde_json::Value::as_str) == Some(expected)
+                || map
+                    .values()
+                    .any(|child| json_tree_has_string(child, key, expected))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|child| json_tree_has_string(child, key, expected)),
+        _ => false,
+    }
+}
+
+fn json_tree_contains(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Object(map) => {
+            map.values().any(|child| json_tree_contains(child, needle))
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().any(|child| json_tree_contains(child, needle))
+        }
+        _ => false,
+    }
+}
+
+fn json_tree_scores_true(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let scores_true = match map.get("Scores") {
+                Some(serde_json::Value::Bool(true)) => true,
+                Some(serde_json::Value::String(text)) => text.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            scores_true || map.values().any(json_tree_scores_true)
+        }
+        serde_json::Value::Array(items) => items.iter().any(json_tree_scores_true),
+        _ => false,
     }
 }
 
