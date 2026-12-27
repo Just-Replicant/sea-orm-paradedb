@@ -1,0 +1,642 @@
+use sea_query::{
+    Alias, Expr, ExprTrait, IntoColumnRef, NullOrdering, Order, PostgresQueryBuilder, Query,
+};
+use sea_query_paradedb::agg::{
+    self, Agg, AggOrder, AggregateVisibility, FN_AGG, FN_COMBINE_AGG,
+    validate_select_agg_visibility,
+};
+use sea_query_paradedb::error::ValidationError;
+use sea_query_paradedb::expr::ParadeDbExpr;
+use sea_query_paradedb::hybrid::{self, DEFAULT_RRF_K, RrfBranch};
+use sea_query_paradedb::indexing::{VectorMetric, VectorOpClass};
+use sea_query_paradedb::join::{self, JoinPushdown, JoinScoreOrder, JoinType, JoinVectorOrder};
+use sea_query_paradedb::scoring::{self, validate_select_limit};
+use sea_query_paradedb::search;
+use sea_query_paradedb::vector::{
+    self, MAX_FIELD_TOP_K_KEYS, MAX_VECTOR_TIEBREAKERS, OP_COSINE_DISTANCE, OP_INNER_PRODUCT,
+    OP_L2_DISTANCE, UnfilteredAnnShape, validate_field_top_k_keys, validate_no_score_and_vector,
+    validate_select_vector_order,
+};
+use serde_json::json;
+
+#[test]
+fn agg_all_typed_builders_render_valid_json() {
+    assert_eq!(Agg::filter_all().to_json().unwrap(), json!({"filter": "*"}));
+
+    let terms: Agg = Agg::terms("category")
+        .size(10)
+        .min_doc_count(2)
+        .missing("unknown")
+        .order_by_count(AggOrder::Desc)
+        .agg("avg_rating", Agg::avg("rating"))
+        .into();
+    assert_eq!(
+        terms.to_json().unwrap(),
+        json!({
+            "terms": {
+                "field": "category",
+                "size": 10,
+                "min_doc_count": 2,
+                "missing": "unknown",
+                "order": { "_count": "desc" }
+            },
+            "aggs": {
+                "avg_rating": { "avg": { "field": "rating" } }
+            }
+        })
+    );
+
+    let range: Agg = Agg::range("rating")
+        .named_bucket("low", None, Some(3.0))
+        .named_bucket("high", Some(3.0), None)
+        .keyed(true)
+        .into();
+    assert_eq!(
+        range.to_json().unwrap(),
+        json!({
+            "range": {
+                "field": "rating",
+                "ranges": [
+                    { "key": "low", "to": 3.0 },
+                    { "key": "high", "from": 3.0 }
+                ],
+                "keyed": true
+            }
+        })
+    );
+
+    let hist: Agg = Agg::histogram("rating", 1.0)
+        .min_doc_count(0)
+        .offset(0.5)
+        .extended_bounds(1.0, 5.0)
+        .hard_bounds(0.0, 6.0)
+        .keyed(false)
+        .into();
+    assert!(hist.to_json_string().unwrap().contains("\"histogram\""));
+
+    let date_hist: Agg = Agg::date_histogram("created_at", "1d")
+        .time_zone("UTC")
+        .offset("+1h")
+        .min_doc_count(1)
+        .into();
+    assert!(
+        date_hist
+            .to_json_string()
+            .unwrap()
+            .contains("\"fixed_interval\":\"1d\"")
+    );
+
+    let cal_hist: Agg = Agg::date_histogram_calendar("created_at", "month").into();
+    assert!(
+        cal_hist
+            .to_json_string()
+            .unwrap()
+            .contains("\"calendar_interval\":\"month\"")
+    );
+
+    assert_eq!(
+        Agg::avg("rating").to_json().unwrap(),
+        json!({"avg": {"field": "rating"}})
+    );
+    assert_eq!(
+        Agg::sum("rating").to_json().unwrap(),
+        json!({"sum": {"field": "rating"}})
+    );
+    assert_eq!(
+        Agg::min("rating").to_json().unwrap(),
+        json!({"min": {"field": "rating"}})
+    );
+    assert_eq!(
+        Agg::max("rating").to_json().unwrap(),
+        json!({"max": {"field": "rating"}})
+    );
+    assert_eq!(
+        Agg::count("id").to_json().unwrap(),
+        json!({"value_count": {"field": "id"}})
+    );
+    assert_eq!(
+        Agg::value_count("id").to_json().unwrap(),
+        json!({"value_count": {"field": "id"}})
+    );
+    assert_eq!(
+        Agg::stats("rating").to_json().unwrap(),
+        json!({"stats": {"field": "rating"}})
+    );
+
+    let pct: Agg = Agg::percentiles("rating")
+        .percents([50.0, 95.0, 99.0])
+        .keyed(true)
+        .into();
+    assert!(pct.to_json_string().unwrap().contains("\"percentiles\""));
+
+    let card: Agg = Agg::cardinality("category")
+        .precision_threshold(1000)
+        .into();
+    assert!(card.to_json_string().unwrap().contains("\"cardinality\""));
+
+    let top: Agg = Agg::top_hits()
+        .size(3)
+        .from(0)
+        .sort_desc("rating")
+        .docvalue_fields(["id", "category"])
+        .into();
+    assert!(top.to_json_string().unwrap().contains("\"top_hits\""));
+
+    let raw = Agg::raw(json!({"terms": {"field": "metadata.color"}}));
+    assert!(raw.validate().is_ok());
+}
+
+#[test]
+fn agg_window_inlines_escaped_json_and_standalone_binds_param() {
+    // Standalone pdb.agg binds JSON as $1
+    let standalone = agg::agg(Agg::filter_all(), AggregateVisibility::Raw).into_expr();
+    let (sql, values) = Query::select()
+        .expr_as(standalone, Alias::new("total"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("category")).pdb_term("electronics"))
+        .build(PostgresQueryBuilder);
+    assert!(sql.contains(&format!("{FN_AGG}($1, 'raw')")), "sql={sql}");
+    assert_eq!(values.0.len(), 2);
+
+    // Window pdb.agg(...) OVER () inlines JSON and escapes single quotes
+    let quoted_facet = agg::agg(
+        Agg::terms("metadata.color").missing("O'Brien"),
+        AggregateVisibility::Threshold,
+    )
+    .filter(Expr::col(Alias::new("in_stock")).eq(true))
+    .over();
+    let (wsql, wvals) = Query::select()
+        .column(Alias::new("id"))
+        .expr_as(quoted_facet, Alias::new("color_facets"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("category")).pdb_term("footwear"))
+        .limit(10)
+        .build(PostgresQueryBuilder);
+    assert!(
+        wsql.contains("O''Brien"),
+        "single quote must be escaped: {wsql}"
+    );
+    assert!(wsql.contains("'threshold') FILTER (WHERE"), "wsql={wsql}");
+    assert!(wsql.contains("OVER ()"), "wsql={wsql}");
+    assert_eq!(wvals.0.len(), 3); // true, "footwear", 10
+}
+
+#[test]
+fn combine_agg_renders_grouped_facet_and_rejects_filter_agg() {
+    let err = agg::combine_agg(agg::agg_default(Agg::filter_all())).unwrap_err();
+    assert_eq!(err, ValidationError::CombineAggRejectsFilter);
+
+    let total = agg::combine_agg(agg::agg(
+        Agg::value_count("id"),
+        AggregateVisibility::Transaction,
+    ))
+    .unwrap()
+    .over();
+
+    let (sql, _) = Query::select()
+        .column(Alias::new("in_stock"))
+        .expr_as(total, Alias::new("total"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("shoes"))
+        .group_by_col(Alias::new("in_stock"))
+        .build(PostgresQueryBuilder);
+
+    assert!(
+        sql.contains(&format!("{FN_COMBINE_AGG}({FN_AGG}(")),
+        "sql={sql}"
+    );
+    assert!(sql.contains("value_count"), "sql={sql}");
+    assert!(sql.contains("OVER ()"), "sql={sql}");
+}
+
+#[test]
+fn mixed_agg_visibility_is_rejected() {
+    let mut select = Query::select();
+    select
+        .column(Alias::new("id"))
+        .expr_as(
+            agg::agg(Agg::filter_all(), AggregateVisibility::Transaction).over(),
+            Alias::new("c1"),
+        )
+        .expr_as(
+            agg::agg(Agg::terms("category"), AggregateVisibility::Raw).over(),
+            Alias::new("c2"),
+        )
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+        .limit(10);
+
+    let err = validate_select_agg_visibility(&select).unwrap_err();
+    assert!(
+        matches!(err, ValidationError::MixedAggregateVisibility { .. }),
+        "got {err:?}"
+    );
+    assert!(matches!(
+        validate_select_limit(&select),
+        Err(ValidationError::MixedAggregateVisibility { .. })
+    ));
+
+    // Matching visibility succeeds
+    let mut ok_select = Query::select();
+    ok_select
+        .column(Alias::new("id"))
+        .expr_as(
+            agg::agg(Agg::filter_all(), AggregateVisibility::Raw).over(),
+            Alias::new("c1"),
+        )
+        .expr_as(
+            agg::agg(Agg::terms("category"), AggregateVisibility::Raw).over(),
+            Alias::new("c2"),
+        )
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+        .limit(10);
+    assert!(validate_select_agg_visibility(&ok_select).is_ok());
+}
+
+#[test]
+fn invalid_agg_specs_return_validation_error() {
+    assert!(matches!(
+        Agg::avg("").validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::from(Agg::terms("cat").size(0)).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::from(Agg::range("r")).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::from(Agg::histogram("r", 0.0)).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::from(Agg::percentiles("r").percents([101.0])).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::raw(json!([1, 2])).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+    assert!(matches!(
+        Agg::filter_all().agg("", Agg::avg("r")).validate(),
+        Err(ValidationError::InvalidAggSpec(_))
+    ));
+}
+
+#[test]
+fn vector_distance_operators_and_opclasses_render_cleanly() {
+    let l2 = Expr::col(Alias::new("embedding")).l2_distance([1.0_f32, 2.0, 3.0]);
+    let cos = Expr::col(Alias::new("embedding")).cosine_distance(vec![0.1_f32, 0.2, 0.3]);
+    let ip = Expr::col(Alias::new("embedding")).inner_product(&[0.5_f32, -0.5][..]);
+    let pgv = vector::distance_with_opclass(
+        Alias::new("embedding"),
+        VectorMetric::Cosine,
+        VectorOpClass::PgVector,
+        vec![1.0_f32, 0.0],
+    )
+    .unwrap();
+
+    let (sql, values) = Query::select()
+        .expr_as(l2, Alias::new("d_l2"))
+        .expr_as(cos, Alias::new("d_cos"))
+        .expr_as(ip, Alias::new("d_ip"))
+        .expr_as(pgv, Alias::new("d_pgv"))
+        .from(Alias::new("mock_items"))
+        .build(PostgresQueryBuilder);
+
+    assert!(
+        sql.contains(OP_L2_DISTANCE) && sql.contains("<->"),
+        "sql={sql}"
+    );
+    assert!(
+        sql.contains(OP_COSINE_DISTANCE) && sql.contains("<=>"),
+        "sql={sql}"
+    );
+    assert!(
+        sql.contains(OP_INNER_PRODUCT) && sql.contains("<#>"),
+        "sql={sql}"
+    );
+    assert!(sql.contains("::pdb.vector"), "sql={sql}");
+    assert!(sql.contains("::vector"), "sql={sql}");
+    assert_eq!(values.0.len(), 4);
+
+    // Scalar subquery RHS
+    let mut sub = Query::select();
+    sub.column(Alias::new("embedding"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("id")).eq(42));
+    let sub_dist =
+        vector::distance_subquery(Alias::new("embedding"), VectorMetric::Cosine, sub).unwrap();
+    let (sub_sql, _) = Query::select()
+        .expr(sub_dist)
+        .from(Alias::new("mock_items"))
+        .build(PostgresQueryBuilder);
+    assert!(sub_sql.contains("<=> (SELECT"), "sub_sql={sub_sql}");
+
+    // Invalid vectors rejected
+    assert!(matches!(
+        vector::l2_distance(Alias::new("e"), Vec::<f32>::new()),
+        Err(ValidationError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        vector::cosine_distance(Alias::new("e"), vec![f32::NAN]),
+        Err(ValidationError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        vector::inner_product(Alias::new("e"), vec![0.0_f32; 16_001]),
+        Err(ValidationError::InvalidVector(_))
+    ));
+}
+
+#[test]
+fn vector_unfiltered_ann_both_shapes_and_outer_threshold() {
+    let shape_a = vector::unfiltered_ann_select(
+        Alias::new("mock_items"),
+        Alias::new("id"),
+        Alias::new("embedding"),
+        VectorMetric::Cosine,
+        vec![1.0_f32, 2.0, 3.0],
+        UnfilteredAnnShape::NoWhere,
+        5,
+    )
+    .unwrap();
+    let (sql_a, _) = shape_a.build(PostgresQueryBuilder);
+    assert!(!sql_a.contains("WHERE"), "Shape A omits WHERE: {sql_a}");
+    assert!(sql_a.contains("ASC NULLS LAST"), "sql_a={sql_a}");
+    assert!(sql_a.contains("LIMIT"), "sql_a={sql_a}");
+
+    let shape_b = vector::unfiltered_ann_select(
+        Alias::new("mock_items"),
+        Alias::new("id"),
+        Alias::new("embedding"),
+        VectorMetric::Cosine,
+        vec![1.0_f32, 2.0, 3.0],
+        UnfilteredAnnShape::PdbAll,
+        5,
+    )
+    .unwrap();
+    let (sql_b, _) = shape_b.build(PostgresQueryBuilder);
+    assert!(
+        sql_b.contains("@@@ pdb.all()"),
+        "Shape B uses pdb.all(): {sql_b}"
+    );
+    assert!(sql_b.contains("ASC NULLS LAST"), "sql_b={sql_b}");
+
+    // Outer-query distance threshold
+    let outer = vector::filter_distance_threshold(shape_b, "distance", 0.35, false).unwrap();
+    let (outer_sql, _) = outer.build(PostgresQueryBuilder);
+    assert!(outer_sql.contains("FROM (SELECT"), "outer_sql={outer_sql}");
+    assert!(
+        outer_sql.contains("\"pdb_vector_candidates\".\"distance\" <"),
+        "outer_sql={outer_sql}"
+    );
+
+    // Non-finite threshold rejected
+    let err = vector::filter_distance_threshold(shape_a, "distance", f64::NAN, true).unwrap_err();
+    assert!(matches!(err, ValidationError::InvalidDistanceThreshold(_)));
+}
+
+#[test]
+fn vector_order_rules_and_score_plus_vector_rejection() {
+    let dist = Expr::col(Alias::new("embedding")).cosine_distance(vec![1.0_f32, 2.0]);
+
+    // Score + vector rejected
+    let mut mixed = Query::select();
+    mixed
+        .column(Alias::new("id"))
+        .expr_as(scoring::score(Alias::new("id")), Alias::new("score"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("shoes"))
+        .limit(10);
+    let err = vector::order_by_distance(&mut mixed, dist.clone(), [Alias::new("id")]).unwrap_err();
+    assert_eq!(err, ValidationError::ScoreAndVectorOrderUnsupported);
+
+    // Also rejected when forced onto SelectStatement
+    mixed.order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::Last);
+    assert_eq!(
+        validate_no_score_and_vector(&mixed),
+        Err(ValidationError::ScoreAndVectorOrderUnsupported)
+    );
+    assert_eq!(
+        validate_select_limit(&mixed),
+        Err(ValidationError::ScoreAndVectorOrderUnsupported)
+    );
+
+    // DESC and NULLS FIRST rejected
+    let mut desc_sel = Query::select();
+    desc_sel
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .order_by_expr_with_nulls(dist.clone(), Order::Desc, NullOrdering::Last)
+        .limit(5);
+    assert!(matches!(
+        validate_select_vector_order(&desc_sel),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+
+    let mut nf_sel = Query::select();
+    nf_sel
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::First)
+        .limit(5);
+    assert!(matches!(
+        validate_select_vector_order(&nf_sel),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+
+    // > 4 tiebreakers rejected
+    let mut too_many = Query::select();
+    too_many
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .limit(5);
+    let err = vector::order_by_distance(
+        &mut too_many,
+        dist,
+        [
+            Alias::new("a"),
+            Alias::new("b"),
+            Alias::new("c"),
+            Alias::new("d"),
+            Alias::new("e"),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::TooManyVectorTiebreakers {
+            count: 5,
+            max: MAX_VECTOR_TIEBREAKERS,
+        }
+    );
+
+    // Field Top-K max 3 columns
+    assert!(validate_field_top_k_keys(MAX_FIELD_TOP_K_KEYS).is_ok());
+    assert_eq!(
+        validate_field_top_k_keys(4),
+        Err(ValidationError::TooManyTopKOrderKeys { count: 4, max: 3 })
+    );
+}
+
+#[test]
+fn hybrid_rrf_cte_builds_expected_sql_and_validates() {
+    let (sql, values) = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .column(Alias::new("description"))
+        .shared_filter(Expr::col(Alias::new("in_stock")).eq(true))
+        .k(DEFAULT_RRF_K)
+        .text(
+            RrfBranch::bm25()
+                .match_any(Alias::new("description"), "running shoes")
+                .tiebreak(Alias::new("id"))
+                .limit(100)
+                .weight(1.0),
+        )
+        .vector(
+            RrfBranch::cosine(Alias::new("embedding"), vec![0.1_f32, 0.2, 0.3])
+                .tiebreak(Alias::new("id"))
+                .limit(100)
+                .weight(0.7),
+        )
+        .limit(10)
+        .build_sql()
+        .unwrap();
+
+    assert!(sql.contains("WITH \"text\" AS"), "sql={sql}");
+    assert!(sql.contains("\"vector\" AS"), "sql={sql}");
+    assert!(sql.contains("\"fused\" AS"), "sql={sql}");
+    assert!(
+        sql.contains("RANK() OVER (ORDER BY pdb.score(\"id\") DESC, \"id\" ASC)"),
+        "sql={sql}"
+    );
+    assert!(sql.contains("ASC NULLS LAST"), "sql={sql}");
+    assert!(
+        sql.contains("@@@ pdb.all()"),
+        "vector branch auto-adds pdb.all(): {sql}"
+    );
+    assert!(sql.contains("1 / (60 + \"rank\")"), "sql={sql}");
+    assert!(sql.contains("0.7 / (60 + \"rank\")"), "sql={sql}");
+    assert!(sql.contains("UNION ALL"), "sql={sql}");
+    assert!(sql.contains("SUM(\"weight\") AS \"score\""), "sql={sql}");
+    assert!(!values.0.is_empty());
+
+    // Validation errors
+    let k0 = hybrid::rrf().k(0).build();
+    assert!(matches!(k0, Err(ValidationError::InvalidRrfConfig(_))));
+
+    let no_pred = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .text(RrfBranch::bm25().limit(10))
+        .vector(RrfBranch::l2(Alias::new("embedding"), [1.0_f32]).limit(10))
+        .limit(5)
+        .build();
+    assert!(matches!(no_pred, Err(ValidationError::InvalidRrfConfig(_))));
+}
+
+#[test]
+fn join_pushdown_helpers_and_validations() {
+    let sum = join::score_sum(
+        (Alias::new("items"), Alias::new("id")),
+        (Alias::new("brands"), Alias::new("id")),
+    );
+    let weighted = join::score_weighted((Alias::new("items"), Alias::new("id")), 2.5).unwrap();
+    let multi = join::score_sum_weighted(&[
+        (
+            (Alias::new("items"), Alias::new("id")).into_column_ref(),
+            1.0,
+        ),
+        (
+            (Alias::new("brands"), Alias::new("id")).into_column_ref(),
+            0.5,
+        ),
+    ])
+    .unwrap();
+    let outer = join::outer_score_sum(
+        (Alias::new("items"), Alias::new("id")),
+        (Alias::new("brands"), Alias::new("id")),
+    );
+
+    let mut select = Query::select();
+    select
+        .expr_as(sum, Alias::new("s1"))
+        .expr_as(weighted, Alias::new("s2"))
+        .expr_as(multi, Alias::new("s3"))
+        .expr_as(outer, Alias::new("s4"))
+        .from(Alias::new("items"))
+        .left_join(
+            Alias::new("brands"),
+            Expr::col((Alias::new("items"), Alias::new("brand_id")))
+                .equals((Alias::new("brands"), Alias::new("id"))),
+        );
+
+    assert_eq!(
+        join::require_limit(&select),
+        Err(ValidationError::MissingJoinLimit)
+    );
+    select.limit(10);
+    assert!(join::require_limit(&select).is_ok());
+
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    assert!(
+        sql.contains("COALESCE(pdb.score(\"items\".\"id\"), 0)"),
+        "sql={sql}"
+    );
+    assert!(
+        sql.contains("(2.5 * pdb.score(\"items\".\"id\"))"),
+        "sql={sql}"
+    );
+
+    // Negative weight rejected
+    assert!(matches!(
+        join::score_weighted(Alias::new("id"), -1.0),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+
+    // JoinPushdown descriptor validations
+    let valid_jp = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .join_type(JoinType::Left)
+        .join_key("items", "brand_id", "brands", "id")
+        .score_order(JoinScoreOrder {
+            terms: vec![
+                ("items".into(), "id".into(), 1.0),
+                ("brands".into(), "id".into(), 0.5),
+            ],
+            outer_coalesce: true,
+        })
+        .limit(10);
+    assert!(valid_jp.validate_select(&select).is_ok());
+
+    // Vector join tiebreaker from wrong table rejected
+    let bad_vec_jp = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .vector_order(JoinVectorOrder {
+            table: "items".into(),
+            column: "embedding".into(),
+            metric: VectorMetric::Cosine,
+            tiebreakers: vec![("brands".into(), "id".into())],
+        })
+        .limit(10);
+    assert_eq!(
+        bad_vec_jp.validate(),
+        Err(ValidationError::JoinVectorTiebreakTableMismatch {
+            vector_table: "items".into(),
+            tiebreak_table: "brands".into(),
+        })
+    );
+
+    // Aggregate join allowed without LIMIT
+    let agg_jp = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .aggregate_only(true);
+    assert!(agg_jp.validate().is_ok());
+}
