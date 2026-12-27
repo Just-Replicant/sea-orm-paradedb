@@ -529,6 +529,7 @@ pub fn select_has_limit(select: &SelectStatement) -> bool {
 /// Validates that a `SelectStatement` is eligible to attach `pdb.score` or `pdb.explain_score`.
 pub fn validate_select_for_score(select: &SelectStatement) -> Result<(), ValidationError> {
     let (sql, _) = select.build(PostgresQueryBuilder);
+    crate::vector::validate_sql_no_score_and_vector(&sql)?;
     if !sql_has_paradedb_predicate(&sql) {
         return Err(ValidationError::MissingParadeDbPredicate {
             context: "pdb.score / pdb.explain_score",
@@ -582,6 +583,10 @@ pub fn validate_select_limit(select: &SelectStatement) -> Result<(), ValidationE
         });
     }
     crate::agg::validate_sql_agg_visibility(&sql)?;
+    crate::vector::validate_sql_vector_order(&sql)?;
+    if crate::vector::sql_has_vector_distance(&sql) && !sql_has_top_level_limit(&sql) {
+        return Err(ValidationError::MissingVectorLimit);
+    }
     if (has_snippet || has_score) && !sql_has_top_level_limit(&sql) {
         let context = if has_snippet {
             "snippets"
@@ -729,7 +734,7 @@ fn sql_has_snippet(sql: &str) -> bool {
         || stripped.contains("pdb.snippet_positions(")
 }
 
-fn sql_has_score(sql: &str) -> bool {
+pub(crate) fn sql_has_score(sql: &str) -> bool {
     let stripped = strip_quoted_spans(sql).to_ascii_lowercase();
     stripped.contains("pdb.score(") || stripped.contains("pdb.explain_score(")
 }

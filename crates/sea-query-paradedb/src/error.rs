@@ -358,4 +358,44 @@ pub enum ValidationError {
         /// Distinct visibility modes detected in the query.
         found: Vec<String>,
     },
+
+    /// A vector value was empty, exceeded 16,000 dimensions, or contained NaN / infinity.
+    #[error("invalid ParadeDB vector: {0}")]
+    InvalidVector(String),
+
+    /// Mixing `pdb.score()` / `pdb.explain_score()` with a vector distance `ORDER BY` is unsupported.
+    #[error(
+        "combining pdb.score() with a vector distance ORDER BY is unsupported in ParadeDB 0.28.3 and falls back to a Postgres sort; use hybrid::rrf() instead"
+    )]
+    ScoreAndVectorOrderUnsupported,
+
+    /// Vector distance `ORDER BY` violated ParadeDB pushdown rules (must be `ASC NULLS LAST`).
+    #[error("invalid vector ORDER BY: {0}")]
+    InvalidVectorOrder(String),
+
+    /// Vector search `ORDER BY` exceeded the maximum of 4 tiebreaker columns (5 sort keys total).
+    #[error("vector ORDER BY has {count} tiebreakers, exceeding ParadeDB's maximum of {max}")]
+    TooManyVectorTiebreakers {
+        /// Number of tiebreakers supplied.
+        count: usize,
+        /// Maximum supported tiebreakers (4).
+        max: usize,
+    },
+
+    /// Field Top-K `ORDER BY` exceeded the maximum of 3 columns.
+    #[error("field Top-K ORDER BY has {count} columns, exceeding ParadeDB's maximum of {max}")]
+    TooManyTopKOrderKeys {
+        /// Number of ORDER BY columns supplied.
+        count: usize,
+        /// Maximum supported field Top-K ORDER BY columns (3).
+        max: usize,
+    },
+
+    /// Outer-query vector distance threshold was NaN or infinite.
+    #[error("invalid vector distance threshold {0}: must be finite")]
+    InvalidDistanceThreshold(f64),
+
+    /// A vector distance `ORDER BY` query is missing a `LIMIT`.
+    #[error("vector distance ORDER BY requires a LIMIT for ParadeDB ANN pushdown")]
+    MissingVectorLimit,
 }

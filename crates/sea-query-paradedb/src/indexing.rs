@@ -62,6 +62,16 @@ pub enum VectorOpClass {
 }
 
 impl VectorMetric {
+    /// Returns the PostgreSQL vector distance operator (`<->`, `<=>`, or `<#>`).
+    #[must_use]
+    pub const fn operator(self) -> &'static str {
+        match self {
+            Self::L2 => "<->",
+            Self::Cosine => "<=>",
+            Self::InnerProduct => "<#>",
+        }
+    }
+
     /// Returns the PostgreSQL operator class name for this metric and family.
     #[must_use]
     pub const fn opclass_name(self, family: VectorOpClass) -> &'static str {

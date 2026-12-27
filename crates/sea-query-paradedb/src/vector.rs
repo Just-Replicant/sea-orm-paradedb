@@ -1,0 +1,675 @@
+//! Vector distance operators (`<->`, `<=>`, `<#>`), `ASC NULLS LAST` ordering,
+//! unfiltered ANN shapes, outer-query distance thresholds, and Top-K tiebreaker validation.
+//!
+//! # Examples
+//!
+//! ```
+//! use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::vector::{self, UnfilteredAnnShape};
+//! use sea_query_paradedb::indexing::VectorMetric;
+//!
+//! let dist = Expr::col(Alias::new("embedding")).cosine_distance(vec![0.1_f32, 0.2, 0.3]);
+//! let mut select = Query::select();
+//! select
+//!     .column(Alias::new("id"))
+//!     .expr_as(dist.clone(), Alias::new("distance"))
+//!     .from(Alias::new("mock_items"))
+//!     .limit(5);
+//! vector::order_by_distance(&mut select, dist, [Alias::new("id")]).unwrap();
+//!
+//! let (sql, values) = select.build(PostgresQueryBuilder);
+//! assert!(sql.contains("<=>"));
+//! assert!(sql.contains("NULLS LAST"));
+//! assert_eq!(values.0.len(), 3);
+//! ```
+
+use sea_query::{
+    Alias, Expr, ExprTrait, IntoColumnRef, IntoTableRef, NullOrdering, Order, PostgresQueryBuilder,
+    Query, SelectStatement, SubQueryStatement,
+};
+
+use crate::error::ValidationError;
+use crate::expr::ParadeDbExpr;
+use crate::indexing::{MAX_VECTOR_DIMENSIONS, VectorMetric, VectorOpClass};
+use crate::scoring::{select_has_limit, select_has_score, sql_has_score};
+use crate::search;
+use crate::tokenizer::validate_alias;
+
+/// Euclidean (L2) vector distance operator (`<->`).
+pub const OP_L2_DISTANCE: &str = "<->";
+
+/// Cosine vector distance operator (`<=>`).
+pub const OP_COSINE_DISTANCE: &str = "<=>";
+
+/// Negative inner product vector distance operator (`<#>`).
+pub const OP_INNER_PRODUCT: &str = "<#>";
+
+/// Maximum number of indexed tiebreaker columns allowed after a vector distance `ORDER BY` key.
+pub const MAX_VECTOR_TIEBREAKERS: usize = 4;
+
+/// Maximum number of `ORDER BY` columns pushed down by ParadeDB field Top-K.
+pub const MAX_FIELD_TOP_K_KEYS: usize = 3;
+
+/// The two valid unfiltered nearest-neighbor (ANN) query shapes in ParadeDB 0.28.3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum UnfilteredAnnShape {
+    /// Shape A: omit `WHERE` entirely, ordering by `distance ASC NULLS LAST, id LIMIT k`.
+    #[default]
+    NoWhere,
+    /// Shape B: include `WHERE key @@@ pdb.all()`, ordering by `distance ASC NULLS LAST, id LIMIT k`.
+    PdbAll,
+}
+
+/// Right-hand side of a vector distance operator (`<->`, `<=>`, `<#>`).
+#[derive(Debug, Clone)]
+pub enum VectorRhs {
+    /// Bound vector literal cast to `pdb.vector` (`$1::pdb.vector`).
+    ParadeDb(Vec<f32>),
+    /// Bound vector literal cast to pgvector `vector` (`$1::vector`).
+    PgVector(Vec<f32>),
+    /// Non-correlated scalar subquery returning a query vector.
+    Subquery(Box<SelectStatement>),
+    /// Pre-built SeaQuery expression (e.g. a bound `pgvector::Vector` value).
+    Expr(Expr),
+}
+
+impl VectorRhs {
+    /// Validates vector components and dimensions, returning the SeaQuery RHS expression.
+    pub fn try_into_expr(self) -> Result<Expr, ValidationError> {
+        match self {
+            Self::ParadeDb(values) => {
+                let literal = format_and_validate_vector(&values)?;
+                Ok(Expr::cust_with_exprs(
+                    "$1::pdb.vector",
+                    [Expr::val(literal)],
+                ))
+            }
+            Self::PgVector(values) => {
+                let literal = format_and_validate_vector(&values)?;
+                Ok(Expr::cust_with_exprs("$1::vector", [Expr::val(literal)]))
+            }
+            Self::Subquery(select) => Ok(Expr::SubQuery(
+                None,
+                Box::new(SubQueryStatement::SelectStatement(*select)),
+            )),
+            Self::Expr(expr) => Ok(expr),
+        }
+    }
+
+    /// Converts into a SeaQuery RHS expression without returning `Result`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the vector is empty, exceeds 16,000 dimensions, or contains NaN/Inf.
+    /// Prefer `try_*` builders when validating untrusted vectors.
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        self.try_into_expr()
+            .expect("invalid ParadeDB vector; use vector::try_* or vector::cosine_distance for fallible input")
+    }
+}
+
+/// Types accepted as the right-hand side of vector distance operators.
+pub trait IntoPdbVector {
+    /// Converts `self` into a [`VectorRhs`].
+    fn into_pdb_vector(self) -> VectorRhs;
+}
+
+impl IntoPdbVector for VectorRhs {
+    fn into_pdb_vector(self) -> VectorRhs {
+        self
+    }
+}
+
+impl IntoPdbVector for Vec<f32> {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self)
+    }
+}
+
+impl IntoPdbVector for &[f32] {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.to_vec())
+    }
+}
+
+impl<const N: usize> IntoPdbVector for [f32; N] {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.to_vec())
+    }
+}
+
+impl<const N: usize> IntoPdbVector for &[f32; N] {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.to_vec())
+    }
+}
+
+impl IntoPdbVector for Vec<f64> {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.into_iter().map(|v| v as f32).collect())
+    }
+}
+
+impl IntoPdbVector for &[f64] {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.iter().map(|&v| v as f32).collect())
+    }
+}
+
+impl IntoPdbVector for SelectStatement {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::Subquery(Box::new(self))
+    }
+}
+
+/// Wraps a vector slice or `Vec<f32>` to bind as a pgvector `$1::vector` RHS.
+#[must_use]
+pub fn pgvector_rhs(values: impl Into<Vec<f32>>) -> VectorRhs {
+    VectorRhs::PgVector(values.into())
+}
+
+/// Wraps a pre-built SeaQuery expression (e.g. a bound `pgvector::Vector`) as a vector RHS.
+#[must_use]
+pub fn expr_rhs(expr: Expr) -> VectorRhs {
+    VectorRhs::Expr(expr)
+}
+
+/// Formats and validates a vector slice for PostgreSQL vector syntax (`[x,y,z]`).
+pub fn format_and_validate_vector(values: &[f32]) -> Result<String, ValidationError> {
+    if values.is_empty() {
+        return Err(ValidationError::InvalidVector(
+            "vector must contain at least one dimension".into(),
+        ));
+    }
+    if values.len() > MAX_VECTOR_DIMENSIONS as usize {
+        return Err(ValidationError::InvalidVector(format!(
+            "vector has {} dimensions, exceeding maximum of {MAX_VECTOR_DIMENSIONS}",
+            values.len()
+        )));
+    }
+    let mut out = String::with_capacity(values.len() * 6 + 2);
+    out.push('[');
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(ValidationError::InvalidVector(format!(
+                "vector element at index {idx} is not finite ({v})"
+            )));
+        }
+        if idx > 0 {
+            out.push(',');
+        }
+        if v == 0.0 {
+            out.push('0');
+        } else {
+            out.push_str(&v.to_string());
+        }
+    }
+    out.push(']');
+    Ok(out)
+}
+
+/// Emits a validated L2 distance expression: `col <-> rhs`.
+pub fn l2_distance(
+    col: impl IntoColumnRef,
+    rhs: impl IntoPdbVector,
+) -> Result<Expr, ValidationError> {
+    distance_expr(Expr::col(col), VectorMetric::L2, rhs)
+}
+
+/// Emits a validated cosine distance expression: `col <=> rhs`.
+pub fn cosine_distance(
+    col: impl IntoColumnRef,
+    rhs: impl IntoPdbVector,
+) -> Result<Expr, ValidationError> {
+    distance_expr(Expr::col(col), VectorMetric::Cosine, rhs)
+}
+
+/// Emits a validated negative inner-product expression: `col <#> rhs`.
+pub fn inner_product(
+    col: impl IntoColumnRef,
+    rhs: impl IntoPdbVector,
+) -> Result<Expr, ValidationError> {
+    distance_expr(Expr::col(col), VectorMetric::InnerProduct, rhs)
+}
+
+/// Emits a validated distance expression for the given [`VectorMetric`].
+pub fn distance(
+    col: impl IntoColumnRef,
+    metric: VectorMetric,
+    rhs: impl IntoPdbVector,
+) -> Result<Expr, ValidationError> {
+    distance_expr(Expr::col(col), metric, rhs)
+}
+
+/// Emits a validated distance expression using the specified [`VectorOpClass`] cast
+/// (`::pdb.vector` for [`VectorOpClass::ParadeDb`], `::vector` for [`VectorOpClass::PgVector`]).
+pub fn distance_with_opclass(
+    col: impl IntoColumnRef,
+    metric: VectorMetric,
+    opclass: VectorOpClass,
+    values: impl Into<Vec<f32>>,
+) -> Result<Expr, ValidationError> {
+    let rhs = match opclass {
+        VectorOpClass::ParadeDb => VectorRhs::ParadeDb(values.into()),
+        VectorOpClass::PgVector => VectorRhs::PgVector(values.into()),
+    };
+    distance_expr(Expr::col(col), metric, rhs)
+}
+
+/// Emits a distance expression against a non-correlated scalar subquery.
+pub fn distance_subquery(
+    col: impl IntoColumnRef,
+    metric: VectorMetric,
+    subquery: SelectStatement,
+) -> Result<Expr, ValidationError> {
+    distance_expr(
+        Expr::col(col),
+        metric,
+        VectorRhs::Subquery(Box::new(subquery)),
+    )
+}
+
+/// Emits a validated vector distance expression for an arbitrary LHS [`Expr`].
+pub fn distance_expr(
+    lhs: Expr,
+    metric: VectorMetric,
+    rhs: impl IntoPdbVector,
+) -> Result<Expr, ValidationError> {
+    let rhs_expr = rhs.into_pdb_vector().try_into_expr()?;
+    let op = metric.operator();
+    Ok(Expr::cust_with_exprs(
+        format!("($1 {op} $2)"),
+        [lhs, rhs_expr],
+    ))
+}
+
+/// Appends `ORDER BY distance_expr ASC NULLS LAST[, tiebreakers ASC...]` to `select`.
+///
+/// Validates:
+/// - No `pdb.score(...)` / `pdb.explain_score(...)` is present on `select`
+///   ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
+/// - At most 4 tiebreaker columns are supplied ([`ValidationError::TooManyVectorTiebreakers`]).
+pub fn order_by_distance<I, C>(
+    select: &mut SelectStatement,
+    distance_expr: Expr,
+    tiebreakers: I,
+) -> Result<(), ValidationError>
+where
+    I: IntoIterator<Item = C>,
+    C: IntoColumnRef,
+{
+    if select_has_score(select) {
+        return Err(ValidationError::ScoreAndVectorOrderUnsupported);
+    }
+    let tiebreaks: Vec<_> = tiebreakers
+        .into_iter()
+        .map(IntoColumnRef::into_column_ref)
+        .collect();
+    if tiebreaks.len() > MAX_VECTOR_TIEBREAKERS {
+        return Err(ValidationError::TooManyVectorTiebreakers {
+            count: tiebreaks.len(),
+            max: MAX_VECTOR_TIEBREAKERS,
+        });
+    }
+    select.order_by_expr_with_nulls(distance_expr, Order::Asc, NullOrdering::Last);
+    for col in tiebreaks {
+        select.order_by(col, Order::Asc);
+    }
+    Ok(())
+}
+
+/// Builds an unfiltered ANN `SelectStatement` using either [`UnfilteredAnnShape::NoWhere`]
+/// (Shape A) or [`UnfilteredAnnShape::PdbAll`] (Shape B).
+pub fn unfiltered_ann_select(
+    table: impl IntoTableRef,
+    key_col: impl IntoColumnRef + Clone,
+    vector_col: impl IntoColumnRef,
+    metric: VectorMetric,
+    query_vec: impl IntoPdbVector,
+    shape: UnfilteredAnnShape,
+    limit: u64,
+) -> Result<SelectStatement, ValidationError> {
+    if limit == 0 {
+        return Err(ValidationError::MissingVectorLimit);
+    }
+    let dist = distance(vector_col, metric, query_vec)?;
+    let mut select = Query::select();
+    select
+        .column(key_col.clone())
+        .expr_as(dist.clone(), Alias::new("distance"))
+        .from(table);
+    if shape == UnfilteredAnnShape::PdbAll {
+        select.and_where(Expr::col(key_col.clone()).pdb_search(search::all()));
+    }
+    order_by_distance(&mut select, dist, [key_col])?;
+    select.limit(limit);
+    Ok(select)
+}
+
+/// Wraps a Top-K vector `SelectStatement` in an outer query that filters by a distance threshold.
+///
+/// ParadeDB does not push distance predicates in `WHERE` into the vector index. Take Top-K
+/// inside the inner query first, then filter `"distance" < threshold` (or `<=` when `inclusive`)
+/// in the outer query.
+pub fn filter_distance_threshold(
+    inner_top_k: SelectStatement,
+    distance_alias: &str,
+    max_distance: f64,
+    inclusive: bool,
+) -> Result<SelectStatement, ValidationError> {
+    validate_alias(distance_alias)?;
+    if !max_distance.is_finite() {
+        return Err(ValidationError::InvalidDistanceThreshold(max_distance));
+    }
+    if !select_has_limit(&inner_top_k) {
+        return Err(ValidationError::MissingVectorLimit);
+    }
+    validate_select_vector_order(&inner_top_k)?;
+
+    let sub_alias = Alias::new("pdb_vector_candidates");
+    let dist_col = Expr::col((sub_alias.clone(), Alias::new(distance_alias)));
+    let pred = if inclusive {
+        dist_col.lte(max_distance)
+    } else {
+        dist_col.lt(max_distance)
+    };
+
+    let mut outer = Query::select();
+    outer
+        .expr(Expr::cust("*"))
+        .from_subquery(inner_top_k, sub_alias)
+        .and_where(pred);
+    Ok(outer)
+}
+
+/// Validates that a field Top-K `ORDER BY` has at most [`MAX_FIELD_TOP_K_KEYS`] (3) columns.
+pub fn validate_field_top_k_keys(count: usize) -> Result<(), ValidationError> {
+    if count > MAX_FIELD_TOP_K_KEYS {
+        return Err(ValidationError::TooManyTopKOrderKeys {
+            count,
+            max: MAX_FIELD_TOP_K_KEYS,
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` if the rendered SQL contains any ParadeDB vector distance operator
+/// (`<->`, `<=>`, or `<#>`).
+#[must_use]
+pub fn select_has_vector_distance(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_vector_distance(&sql)
+}
+
+/// Returns `true` if `sql` contains a vector distance operator (`<->`, `<=>`, `<#>`).
+#[must_use]
+pub(crate) fn sql_has_vector_distance(sql: &str) -> bool {
+    let stripped = strip_sql_quotes(sql);
+    stripped.contains(OP_L2_DISTANCE)
+        || stripped.contains(OP_COSINE_DISTANCE)
+        || stripped.contains(OP_INNER_PRODUCT)
+}
+
+/// Returns `true` if the rendered SQL has a vector distance operator inside its `WHERE` clause.
+#[must_use]
+pub fn select_has_where_vector_distance(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    let stripped = strip_sql_quotes(&sql);
+    let upper = stripped.to_ascii_uppercase();
+    let Some(where_pos) = upper.find(" WHERE ") else {
+        return false;
+    };
+    let after_where = &stripped[where_pos + 7..];
+    let upper_after = &upper[where_pos + 7..];
+    let end = [" ORDER BY ", " GROUP BY ", " LIMIT ", " OFFSET "]
+        .iter()
+        .filter_map(|kw| upper_after.find(kw))
+        .min()
+        .unwrap_or(after_where.len());
+    let where_clause = &after_where[..end];
+    where_clause.contains(OP_L2_DISTANCE)
+        || where_clause.contains(OP_COSINE_DISTANCE)
+        || where_clause.contains(OP_INNER_PRODUCT)
+}
+
+/// Rejects any `SelectStatement` that combines `pdb.score` / `pdb.explain_score`
+/// with a vector distance operator (`<->`, `<=>`, `<#>`).
+pub fn validate_no_score_and_vector(select: &SelectStatement) -> Result<(), ValidationError> {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    validate_sql_no_score_and_vector(&sql)
+}
+
+pub(crate) fn validate_sql_no_score_and_vector(sql: &str) -> Result<(), ValidationError> {
+    if sql_has_score(sql) && sql_has_vector_distance(sql) {
+        return Err(ValidationError::ScoreAndVectorOrderUnsupported);
+    }
+    Ok(())
+}
+
+/// Validates vector `ORDER BY` pushdown rules on a `SelectStatement`:
+///
+/// - Rejects mixing `pdb.score` / `pdb.explain_score` with a vector distance.
+/// - If `ORDER BY` contains a vector distance operator:
+///   - Requires a top-level `LIMIT`.
+///   - Requires the distance to be the first `ORDER BY` key, ascending, with `NULLS LAST`
+///     (rejects `DESC` and `NULLS FIRST`).
+///   - Rejects more than 4 tiebreaker keys (5 total `ORDER BY` keys).
+pub fn validate_select_vector_order(select: &SelectStatement) -> Result<(), ValidationError> {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    validate_sql_vector_order(&sql)
+}
+
+pub(crate) fn validate_sql_vector_order(sql: &str) -> Result<(), ValidationError> {
+    validate_sql_no_score_and_vector(sql)?;
+    let Some(order_clause) = extract_top_level_order_by(sql) else {
+        return Ok(());
+    };
+    if !sql_has_vector_distance(order_clause) {
+        return Ok(());
+    }
+    let keys = split_top_level_commas(order_clause);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let first = keys[0].trim();
+    if !sql_has_vector_distance(first) {
+        return Err(ValidationError::InvalidVectorOrder(
+            "vector distance must be the first ORDER BY key".into(),
+        ));
+    }
+    let first_upper = strip_sql_quotes(first).to_ascii_uppercase();
+    if first_upper.contains(" DESC") {
+        return Err(ValidationError::InvalidVectorOrder(
+            "vector distance ORDER BY must be ASC, not DESC".into(),
+        ));
+    }
+    if first_upper.contains("NULLS FIRST") {
+        return Err(ValidationError::InvalidVectorOrder(
+            "vector distance ORDER BY must use NULLS LAST, not NULLS FIRST".into(),
+        ));
+    }
+    let tiebreaker_count = keys.len().saturating_sub(1);
+    if tiebreaker_count > MAX_VECTOR_TIEBREAKERS {
+        return Err(ValidationError::TooManyVectorTiebreakers {
+            count: tiebreaker_count,
+            max: MAX_VECTOR_TIEBREAKERS,
+        });
+    }
+    Ok(())
+}
+
+fn strip_sql_quotes(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        if in_single {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_single = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_double = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn extract_top_level_order_by(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    let mut order_start = None;
+
+    while i < bytes.len() {
+        if in_single {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let rest = &sql[i..];
+                if order_start.is_none() && starts_with_keyword_ci(rest, "ORDER BY") {
+                    order_start = Some(i + "ORDER BY".len());
+                    i += "ORDER BY".len();
+                    continue;
+                }
+                if let Some(start) = order_start
+                    && (starts_with_keyword_ci(rest, "LIMIT")
+                        || starts_with_keyword_ci(rest, "OFFSET")
+                        || starts_with_keyword_ci(rest, "FETCH")
+                        || starts_with_keyword_ci(rest, "FOR"))
+                {
+                    return Some(sql[start..i].trim());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    order_start.map(|s| sql[s..].trim())
+}
+
+fn starts_with_keyword_ci(rest: &str, keyword: &str) -> bool {
+    if rest.len() < keyword.len() {
+        return false;
+    }
+    let Some(prefix) = rest.get(..keyword.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(keyword) {
+        return false;
+    }
+    rest.as_bytes()
+        .get(keyword.len())
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+}
+
+fn split_top_level_commas(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_single {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&clause[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start <= clause.len() {
+        let tail = clause[start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}

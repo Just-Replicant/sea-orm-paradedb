@@ -18,9 +18,11 @@
 use sea_query::{Expr, Value};
 
 use crate::error::ValidationError;
+use crate::indexing::VectorMetric;
 use crate::query::PdbQuery;
 use crate::search::{self, MoreLikeThisOptions};
 use crate::tokenizer::{Tokenizer, quote_sql_string, validate_alias};
+use crate::vector::{self, IntoPdbVector};
 
 /// ParadeDB general search operator (`@@@`).
 pub const OP_SEARCH: &str = "@@@";
@@ -416,6 +418,36 @@ pub trait ParadeDbExpr: Sized {
         doc: &serde_json::Value,
         opts: MoreLikeThisOptions,
     ) -> Result<Expr, ValidationError>;
+
+    /// Emits `(self <-> rhs)` (Euclidean / L2 vector distance).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rhs` is an invalid vector; use [`Self::try_l2_distance`] for fallible input.
+    fn l2_distance(self, rhs: impl IntoPdbVector) -> Expr;
+
+    /// Emits `(self <=> rhs)` (cosine vector distance).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rhs` is an invalid vector; use [`Self::try_cosine_distance`] for fallible input.
+    fn cosine_distance(self, rhs: impl IntoPdbVector) -> Expr;
+
+    /// Emits `(self <#> rhs)` (negative inner product vector distance).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rhs` is an invalid vector; use [`Self::try_inner_product`] for fallible input.
+    fn inner_product(self, rhs: impl IntoPdbVector) -> Expr;
+
+    /// Fallible version of [`Self::l2_distance`] validating vector dimensions and finiteness.
+    fn try_l2_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
+
+    /// Fallible version of [`Self::cosine_distance`] validating vector dimensions and finiteness.
+    fn try_cosine_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
+
+    /// Fallible version of [`Self::inner_product`] validating vector dimensions and finiteness.
+    fn try_inner_product(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
 }
 
 impl ParadeDbExpr for Expr {
@@ -485,5 +517,32 @@ impl ParadeDbExpr for Expr {
         opts: MoreLikeThisOptions,
     ) -> Result<Expr, ValidationError> {
         Ok(self.pdb_search(search::more_like_this_doc(doc, opts)?))
+    }
+
+    fn l2_distance(self, rhs: impl IntoPdbVector) -> Expr {
+        self.try_l2_distance(rhs)
+            .expect("invalid ParadeDB vector; use try_l2_distance for fallible input")
+    }
+
+    fn cosine_distance(self, rhs: impl IntoPdbVector) -> Expr {
+        self.try_cosine_distance(rhs)
+            .expect("invalid ParadeDB vector; use try_cosine_distance for fallible input")
+    }
+
+    fn inner_product(self, rhs: impl IntoPdbVector) -> Expr {
+        self.try_inner_product(rhs)
+            .expect("invalid ParadeDB vector; use try_inner_product for fallible input")
+    }
+
+    fn try_l2_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        vector::distance_expr(self, VectorMetric::L2, rhs)
+    }
+
+    fn try_cosine_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        vector::distance_expr(self, VectorMetric::Cosine, rhs)
+    }
+
+    fn try_inner_product(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError> {
+        vector::distance_expr(self, VectorMetric::InnerProduct, rhs)
     }
 }

@@ -42,6 +42,7 @@ pub mod scoring;
 pub mod search;
 pub mod synonym;
 pub mod tokenizer;
+pub mod vector;
 pub mod version;
 
 pub use agg::{
@@ -69,6 +70,10 @@ pub use scoring::{
 pub use search::{
     FuzzyTermOptions, MAX_PARSE_QUERY_LEN, MAX_REGEX_PATTERN_LEN, MatchOptions,
     MoreLikeThisOptions, ParseOptions, RangeTermRelation, RegexPhraseOptions,
+};
+pub use vector::{
+    IntoPdbVector, MAX_FIELD_TOP_K_KEYS, MAX_VECTOR_TIEBREAKERS, OP_COSINE_DISTANCE,
+    OP_INNER_PRODUCT, OP_L2_DISTANCE, UnfilteredAnnShape, VectorRhs,
 };
 pub use version::{
     MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION, ensure_pg_search_version,
