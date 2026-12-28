@@ -1510,6 +1510,7 @@ async fn live_pg17_phase4_explain_pushdown_assertions() {
 async fn live_phase5_facets_and_aggregates() {
     use sea_orm::{DbBackend, FromQueryResult};
     use sea_orm_paradedb::agg::{self, Agg, AggregateVisibility};
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
     use sea_orm_paradedb::expr::ParadeDbExpr;
     use sea_orm_paradedb::search;
     use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query};
@@ -1542,107 +1543,121 @@ async fn live_phase5_facets_and_aggregates() {
         .unwrap();
     assert_index_ready(&db, idx).await;
 
-    // 1. Standalone pdb.agg(...) with ParadeDB predicate
-    let agg_expr = agg::try_agg(
-        Agg::terms("category").size(10),
-        AggregateVisibility::Transaction,
-    )
-    .unwrap()
-    .try_into_expr()
-    .unwrap();
-    let (agg_sql, agg_vals) = Query::select()
-        .expr_as(agg_expr, Alias::new("category_facets"))
-        .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
-        .build(PostgresQueryBuilder);
-    let agg_row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            agg_sql,
-            agg_vals,
-        ))
-        .await
-        .unwrap()
-        .expect("standalone pdb.agg returns a row");
-    let facets_json: serde_json::Value = agg_row.try_get("", "category_facets").unwrap();
-    assert!(facets_json.get("buckets").is_some(), "facets={facets_json}");
+    let run: Result<(), Box<dyn std::error::Error>> = async {
+        // 1. Standalone pdb.agg($1::jsonb) with ParadeDB predicate + EXPLAIN pushdown check
+        let agg_expr = agg::try_agg(
+            Agg::terms("category").size(10),
+            AggregateVisibility::Transaction,
+        )?
+        .try_into_expr()?;
+        let (agg_sql, agg_vals) = Query::select()
+            .expr_as(agg_expr, Alias::new("category_facets"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+            .build(PostgresQueryBuilder);
+        let agg_stmt = Statement::from_sql_and_values(DbBackend::Postgres, agg_sql, agg_vals);
+        let agg_row = db
+            .query_one_raw(agg_stmt.clone())
+            .await?
+            .ok_or("standalone pdb.agg returned no row")?;
+        let facets_json: serde_json::Value = agg_row.try_get("", "category_facets")?;
+        if facets_json.get("buckets").is_none() {
+            return Err(format!("expected buckets in facets={facets_json}").into());
+        }
+        let agg_plan = diagnostics::explain_with(
+            &db,
+            agg_stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await?;
+        agg_plan
+            .assert_paradedb_pushdown()
+            .map_err(|e| format!("standalone pdb.agg EXPLAIN pushdown failed: {e}"))?;
 
-    // 2. Window facets pdb.agg(...) OVER () with ParadeDB predicate
-    let total_over = agg::try_agg(Agg::filter_all(), AggregateVisibility::Transaction)
+        // 2. Window facets pdb.agg(...) OVER () with ParadeDB predicate + EXPLAIN pushdown check
+        let total_over =
+            agg::try_agg(Agg::filter_all(), AggregateVisibility::Transaction)?.try_over()?;
+        let cats_over = agg::try_agg(
+            Agg::terms("category").size(10),
+            AggregateVisibility::Transaction,
+        )?
+        .try_over()?;
+        let (win_sql, win_vals) = Query::select()
+            .column(Alias::new("id"))
+            .expr_as(total_over, Alias::new("total_count"))
+            .expr_as(cats_over, Alias::new("category_facets"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+            .order_by(Alias::new("rating"), Order::Desc)
+            .order_by(Alias::new("id"), Order::Asc)
+            .limit(2)
+            .build(PostgresQueryBuilder);
+        let win_stmt = Statement::from_sql_and_values(DbBackend::Postgres, win_sql, win_vals);
+        let win_rows = db.query_all_raw(win_stmt.clone()).await?;
+        if win_rows.len() != 2 {
+            return Err(format!("expected 2 window facet rows, got {}", win_rows.len()).into());
+        }
+        let win_plan = diagnostics::explain_with(
+            &db,
+            win_stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await?;
+        win_plan
+            .assert_paradedb_pushdown()
+            .map_err(|e| format!("window facet EXPLAIN pushdown failed: {e}"))?;
+
+        // 3. Grouped cross-group facet with pdb.combine_agg(pdb.agg(...)) OVER ()
+        let combine_over = agg::combine_agg(
+            agg::try_agg(Agg::value_count("id"), AggregateVisibility::Transaction).unwrap(),
+        )
         .unwrap()
         .try_over()
         .unwrap();
-    let cats_over = agg::try_agg(
-        Agg::terms("category").size(10),
-        AggregateVisibility::Transaction,
-    )
-    .unwrap()
-    .try_over()
-    .unwrap();
-    let (win_sql, win_vals) = Query::select()
-        .column(Alias::new("id"))
-        .expr_as(total_over, Alias::new("total_count"))
-        .expr_as(cats_over, Alias::new("category_facets"))
-        .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
-        .order_by(Alias::new("rating"), Order::Desc)
-        .order_by(Alias::new("id"), Order::Asc)
-        .limit(2)
-        .build(PostgresQueryBuilder);
-    let win_rows = db
-        .query_all_raw(Statement::from_sql_and_values(
+        let (grp_sql, grp_vals) = Query::select()
+            .column(Alias::new("category"))
+            .expr_as(combine_over, Alias::new("total"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+            .group_by_col(Alias::new("category"))
+            .build(PostgresQueryBuilder);
+        #[derive(Debug, FromQueryResult)]
+        struct GroupFacetRow {
+            category: String,
+            total: serde_json::Value,
+        }
+        let grp_rows = GroupFacetRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            win_sql,
-            win_vals,
+            grp_sql,
+            grp_vals,
         ))
-        .await
-        .unwrap();
-    assert_eq!(win_rows.len(), 2);
-
-    // 3. Grouped cross-group facet with pdb.combine_agg(pdb.agg(...)) OVER ()
-    let combine_over = agg::combine_agg(
-        agg::try_agg(Agg::value_count("id"), AggregateVisibility::Transaction).unwrap(),
-    )
-    .unwrap()
-    .try_over()
-    .unwrap();
-    let (grp_sql, grp_vals) = Query::select()
-        .column(Alias::new("category"))
-        .expr_as(combine_over, Alias::new("total"))
-        .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
-        .group_by_col(Alias::new("category"))
-        .build(PostgresQueryBuilder);
-    #[derive(Debug, FromQueryResult)]
-    struct GroupFacetRow {
-        category: String,
-        total: serde_json::Value,
-    }
-    let grp_rows = GroupFacetRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        grp_sql,
-        grp_vals,
-    ))
-    .all(&db)
-    .await
-    .unwrap();
-    assert_eq!(grp_rows.len(), 2, "expected 2 categories: {grp_rows:?}");
-    assert!(
-        grp_rows
+        .all(&db)
+        .await?;
+        if grp_rows.len() != 2 {
+            return Err(format!("expected 2 categories: {grp_rows:?}").into());
+        }
+        if !grp_rows
             .iter()
             .all(|r| !r.category.is_empty() && r.total.get("value").is_some())
-    );
+        {
+            return Err(format!("unexpected grouped facet rows: {grp_rows:?}").into());
+        }
+        Ok(())
+    }
+    .await;
 
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
-        .await
-        .unwrap();
+    let _ = manager.drop_paradedb_index(idx, true).await;
+    let _ = db
+        .execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
+        .await;
+    run.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires live ParadeDB PG17 instance (set PARADEDB_TEST_URL)"]
 async fn live_phase5_vector_ann_and_distance_threshold() {
     use sea_orm::DbBackend;
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
     use sea_orm_paradedb::indexing::VectorField;
     use sea_orm_paradedb::vector::{self, UnfilteredAnnShape};
     use sea_query::{Alias, PostgresQueryBuilder};
@@ -1671,83 +1686,113 @@ async fn live_phase5_vector_ann_and_distance_threshold() {
         .unwrap();
     assert_index_ready(&db, idx).await;
 
-    let query_vec = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let run: Result<(), Box<dyn std::error::Error>> = async {
+        let query_vec = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 
-    // Shape A: unfiltered ANN with no WHERE
-    let shape_a = vector::unfiltered_ann_select(
-        Alias::new(table),
-        Alias::new("id"),
-        Alias::new("embedding"),
-        VectorMetric::Cosine,
-        query_vec.clone(),
-        UnfilteredAnnShape::NoWhere,
-        3,
-    )
-    .unwrap();
-    let (sql_a, vals_a) = shape_a.build(PostgresQueryBuilder);
-    let rows_a = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql_a,
-            vals_a,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(rows_a.len(), 3);
-    let top_id_a: i32 = rows_a[0].try_get("", "id").unwrap();
-    assert_eq!(top_id_a, 1, "exact matching vector row 1 must rank first");
+        // Shape A: unfiltered ANN with no WHERE + EXPLAIN Top-K pushdown assertion
+        let shape_a = vector::unfiltered_ann_select(
+            Alias::new(table),
+            Alias::new("id"),
+            Alias::new("embedding"),
+            VectorMetric::Cosine,
+            query_vec.clone(),
+            UnfilteredAnnShape::NoWhere,
+            3,
+        )?;
+        let (sql_a, vals_a) = shape_a.build(PostgresQueryBuilder);
+        let stmt_a = Statement::from_sql_and_values(DbBackend::Postgres, sql_a, vals_a);
+        let rows_a = db.query_all_raw(stmt_a.clone()).await?;
+        if rows_a.len() != 3 {
+            return Err(format!("Shape A expected 3 rows, got {}", rows_a.len()).into());
+        }
+        let top_id_a: i32 = rows_a[0].try_get("", "id")?;
+        if top_id_a != 1 {
+            return Err(format!(
+                "Shape A exact matching vector row 1 must rank first, got {top_id_a}"
+            )
+            .into());
+        }
+        let plan_a = diagnostics::explain_with(
+            &db,
+            stmt_a,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await?;
+        plan_a
+            .assert_paradedb_pushdown()
+            .map_err(|e| format!("Shape A ANN EXPLAIN pushdown failed: {e}"))?;
+        plan_a
+            .assert_top_k_pushdown()
+            .map_err(|e| format!("Shape A ANN EXPLAIN Top-K pushdown failed: {e}"))?;
 
-    // Shape B: unfiltered ANN with WHERE id @@@ pdb.all()
-    let shape_b = vector::unfiltered_ann_select(
-        Alias::new(table),
-        Alias::new("id"),
-        Alias::new("embedding"),
-        VectorMetric::Cosine,
-        query_vec,
-        UnfilteredAnnShape::PdbAll,
-        3,
-    )
-    .unwrap();
-    let (sql_b, vals_b) = shape_b.clone().build(PostgresQueryBuilder);
-    let rows_b = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql_b,
-            vals_b,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(rows_b.len(), 3);
-    let top_id_b: i32 = rows_b[0].try_get("", "id").unwrap();
-    assert_eq!(top_id_b, 1);
+        // Shape B: unfiltered ANN with WHERE id @@@ pdb.all() + EXPLAIN Top-K pushdown assertion
+        let shape_b = vector::unfiltered_ann_select(
+            Alias::new(table),
+            Alias::new("id"),
+            Alias::new("embedding"),
+            VectorMetric::Cosine,
+            query_vec,
+            UnfilteredAnnShape::PdbAll,
+            3,
+        )?;
+        let (sql_b, vals_b) = shape_b.clone().build(PostgresQueryBuilder);
+        let stmt_b = Statement::from_sql_and_values(DbBackend::Postgres, sql_b, vals_b);
+        let rows_b = db.query_all_raw(stmt_b.clone()).await?;
+        if rows_b.len() != 3 {
+            return Err(format!("Shape B expected 3 rows, got {}", rows_b.len()).into());
+        }
+        let top_id_b: i32 = rows_b[0].try_get("", "id")?;
+        if top_id_b != 1 {
+            return Err(format!("Shape B expected id=1 first, got {top_id_b}").into());
+        }
+        let plan_b = diagnostics::explain_with(
+            &db,
+            stmt_b,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await?;
+        plan_b
+            .assert_paradedb_pushdown()
+            .map_err(|e| format!("Shape B ANN EXPLAIN pushdown failed: {e}"))?;
+        plan_b
+            .assert_top_k_pushdown()
+            .map_err(|e| format!("Shape B ANN EXPLAIN Top-K pushdown failed: {e}"))?;
 
-    // Outer-query distance threshold with re-applied ORDER BY distance ASC
-    let outer = vector::filter_distance_threshold(shape_b, "distance", 0.05, true).unwrap();
-    let (outer_sql, outer_vals) = outer.build(PostgresQueryBuilder);
-    let outer_rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            outer_sql,
-            outer_vals,
-        ))
-        .await
-        .unwrap();
-    assert!(!outer_rows.is_empty());
-    let mut prev_dist = f64::NEG_INFINITY;
-    for row in &outer_rows {
-        let d: f64 = row.try_get("", "distance").unwrap();
-        assert!(d <= 0.05, "distance {d} exceeded threshold 0.05");
-        assert!(
-            d >= prev_dist,
-            "outer distances must be ascending: {prev_dist} -> {d}"
-        );
-        prev_dist = d;
+        // Outer-query distance threshold with re-applied ORDER BY distance ASC
+        let outer = vector::filter_distance_threshold(shape_b, "distance", 0.05, true)?;
+        let (outer_sql, outer_vals) = outer.build(PostgresQueryBuilder);
+        let outer_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                outer_sql,
+                outer_vals,
+            ))
+            .await?;
+        if outer_rows.is_empty() {
+            return Err("expected at least one row within distance threshold 0.05".into());
+        }
+        let mut prev_dist = f64::NEG_INFINITY;
+        for row in &outer_rows {
+            let d: f64 = row.try_get("", "distance")?;
+            if d > 0.05 {
+                return Err(format!("distance {d} exceeded threshold 0.05").into());
+            }
+            if d < prev_dist {
+                return Err(
+                    format!("outer distances must be ascending: {prev_dist} -> {d}").into(),
+                );
+            }
+            prev_dist = d;
+        }
+        Ok(())
     }
+    .await;
 
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
-        .await
-        .unwrap();
+    let _ = manager.drop_paradedb_index(idx, true).await;
+    let _ = db
+        .execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
+        .await;
+    run.unwrap();
 }
 
 #[tokio::test]
