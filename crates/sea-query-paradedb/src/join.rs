@@ -36,7 +36,7 @@
 //! assert!(sql.contains("LIMIT"));
 //! ```
 
-use sea_query::{ColumnRef, Expr, IntoColumnRef, PostgresQueryBuilder, SelectStatement};
+use sea_query::{ColumnRef, Expr, ExprTrait, IntoColumnRef, PostgresQueryBuilder, SelectStatement};
 
 use crate::error::ValidationError;
 use crate::indexing::VectorMetric;
@@ -308,10 +308,45 @@ impl JoinPushdown {
     /// - No score+vector combination, valid vector `ORDER BY`, and no `WHERE` distance predicate.
     pub fn validate_select(&self, select: &SelectStatement) -> Result<(), ValidationError> {
         self.validate()?;
-        if !select_has_join(select) {
-            return Err(ValidationError::InvalidJoinConfig(
-                "ParadeDB join pushdown requires a JOIN clause on the query".into(),
-            ));
+        let (sql, _) = select.build(PostgresQueryBuilder);
+        match self.join_type {
+            Some(JoinType::Semi) => {
+                if !sql_has_semi_join(&sql) {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "ParadeDB SEMI join pushdown requires an IN (SELECT ...) or EXISTS (SELECT ...) subquery predicate"
+                            .into(),
+                    ));
+                }
+            }
+            Some(JoinType::Anti) => {
+                if !sql_has_anti_join(&sql) {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "ParadeDB ANTI join pushdown requires a NOT IN (SELECT ...) or NOT EXISTS (SELECT ...) subquery predicate"
+                            .into(),
+                    ));
+                }
+            }
+            Some(
+                JoinType::Inner
+                | JoinType::Left
+                | JoinType::Right
+                | JoinType::Full
+                | JoinType::Cross,
+            ) => {
+                if !sql_has_explicit_join(&sql) {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "ParadeDB join pushdown requires a JOIN clause on the query".into(),
+                    ));
+                }
+            }
+            None => {
+                if !sql_has_join(&sql) {
+                    return Err(ValidationError::InvalidJoinConfig(
+                        "ParadeDB join pushdown requires a JOIN clause, or a SEMI/ANTI (IN/EXISTS) subquery predicate"
+                            .into(),
+                    ));
+                }
+            }
         }
         let has_lexical = select_has_paradedb_predicate(select);
         let has_vector_order = select_has_vector_order(select);
@@ -324,14 +359,13 @@ impl JoinPushdown {
             && (!matches!(
                 self.join_type,
                 None | Some(JoinType::Inner | JoinType::Semi)
-            ) || select_has_non_inner_join(select))
+            ) || sql_has_non_inner_or_semi_join(&sql))
         {
             return Err(ValidationError::InvalidJoinConfig(
                 "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
                     .into(),
             ));
         }
-        let (sql, _) = select.build(PostgresQueryBuilder);
         for ((lt, lc), (rt, rc)) in &self.join_keys {
             let left_col = format!(r#""{lc}""#);
             let right_col = format!(r#""{rc}""#);
@@ -363,9 +397,11 @@ impl JoinPushdown {
 /// - Rejects score+vector combinations, invalid vector `ORDER BY`, and `WHERE` vector
 ///   distance predicates.
 pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
-    if !select_has_join(select) {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    if !sql_has_join(&sql) {
         return Err(ValidationError::InvalidJoinConfig(
-            "ParadeDB join pushdown requires a JOIN clause on the query".into(),
+            "ParadeDB join pushdown requires a JOIN clause, or a SEMI/ANTI (IN/EXISTS) subquery predicate"
+                .into(),
         ));
     }
     let has_lexical = select_has_paradedb_predicate(select);
@@ -375,7 +411,7 @@ pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
             context: "ParadeDB join pushdown",
         });
     }
-    if has_vector_order && select_has_non_inner_join(select) {
+    if has_vector_order && sql_has_non_inner_or_semi_join(&sql) {
         return Err(ValidationError::InvalidJoinConfig(
             "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
                 .into(),
@@ -390,9 +426,8 @@ pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn select_has_non_inner_join(select: &SelectStatement) -> bool {
-    let (sql, _) = select.build(PostgresQueryBuilder);
-    let upper = sql.to_ascii_uppercase();
+fn sql_has_non_inner_or_semi_join(sql: &str) -> bool {
+    let upper = strip_single_quoted_literals(sql).to_ascii_uppercase();
     upper.contains(" LEFT JOIN ")
         || upper.contains(" LEFT OUTER JOIN ")
         || upper.contains(" RIGHT JOIN ")
@@ -400,18 +435,157 @@ fn select_has_non_inner_join(select: &SelectStatement) -> bool {
         || upper.contains(" FULL JOIN ")
         || upper.contains(" FULL OUTER JOIN ")
         || upper.contains(" CROSS JOIN ")
+        || sql_has_anti_join(sql)
 }
 
-/// Returns `true` if the rendered SQL contains a `JOIN` clause.
+/// Returns `true` if the rendered SQL contains a `JOIN` clause or a ParadeDB
+/// `SEMI`/`ANTI` join subquery predicate (`IN (SELECT ...)`, `EXISTS (SELECT ...)`,
+/// `NOT IN (SELECT ...)`, or `NOT EXISTS (SELECT ...)`).
 #[must_use]
 pub fn select_has_join(select: &SelectStatement) -> bool {
     let (sql, _) = select.build(PostgresQueryBuilder);
     sql_has_join(&sql)
 }
 
-pub(crate) fn sql_has_join(sql: &str) -> bool {
-    let upper = sql.to_ascii_uppercase();
+/// Returns `true` if the rendered SQL contains a ParadeDB `SEMI` join shape
+/// (`IN (SELECT ...)` or `EXISTS (SELECT ...)`).
+#[must_use]
+pub fn select_has_semi_join(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_semi_join(&sql)
+}
+
+/// Returns `true` if the rendered SQL contains a ParadeDB `ANTI` join shape
+/// (`NOT IN (SELECT ...)` or `NOT EXISTS (SELECT ...)`).
+#[must_use]
+pub fn select_has_anti_join(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_anti_join(&sql)
+}
+
+pub(crate) fn sql_has_explicit_join(sql: &str) -> bool {
+    let upper = strip_single_quoted_literals(sql).to_ascii_uppercase();
     upper.contains(" JOIN ")
+}
+
+pub(crate) fn sql_has_semi_join(sql: &str) -> bool {
+    let normalized = normalize_sql_tokens(sql);
+    contains_subquery_pred(&normalized, "EXISTS", false)
+        || contains_subquery_pred(&normalized, "IN", false)
+}
+
+pub(crate) fn sql_has_anti_join(sql: &str) -> bool {
+    let normalized = normalize_sql_tokens(sql);
+    contains_subquery_pred(&normalized, "EXISTS", true)
+        || contains_subquery_pred(&normalized, "IN", true)
+}
+
+pub(crate) fn sql_has_join(sql: &str) -> bool {
+    sql_has_explicit_join(sql) || sql_has_semi_join(sql) || sql_has_anti_join(sql)
+}
+
+fn strip_single_quoted_literals(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Uppercases SQL outside single-quoted literals and collapses whitespace, inserting
+/// spaces around `(` and `)` so token sequences like `NOT IN ( SELECT` can be matched reliably.
+fn normalize_sql_tokens(sql: &str) -> String {
+    let stripped = strip_single_quoted_literals(sql);
+    let mut out = String::with_capacity(stripped.len() + 16);
+    let mut prev_space = true;
+    for ch in stripped.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch == '(' || ch == ')' {
+            if !prev_space {
+                out.push(' ');
+            }
+            out.push(ch);
+            out.push(' ');
+            prev_space = true;
+        } else {
+            out.push(ch.to_ascii_uppercase());
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Checks for `[NOT] <kw> ( SELECT ` in token-normalized SQL.
+/// When `negated` is `true`, requires `NOT` immediately before `<kw>`;
+/// when `false`, requires `<kw>` NOT preceded by `NOT`.
+fn contains_subquery_pred(normalized: &str, kw: &str, negated: bool) -> bool {
+    let needle = format!("{kw} ( SELECT ");
+    let mut search_from = 0;
+    while let Some(rel) = normalized[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0 || normalized.as_bytes()[pos - 1] == b' ';
+        if boundary_ok {
+            let prefix = normalized[..pos].trim_end();
+            let preceded_by_not =
+                prefix == "NOT" || prefix.ends_with(" NOT") || prefix.ends_with("( NOT");
+            if negated == preceded_by_not {
+                return true;
+            }
+        }
+        search_from = pos + needle.len();
+    }
+    false
+}
+
+/// Builds a ParadeDB `SEMI` join predicate: `col IN (subquery)`.
+#[must_use]
+pub fn semi_in(col: impl IntoColumnRef, subquery: SelectStatement) -> Expr {
+    Expr::col(col).in_subquery(subquery)
+}
+
+/// Builds a ParadeDB `SEMI` join predicate: `EXISTS (subquery)`.
+#[must_use]
+pub fn semi_exists(subquery: SelectStatement) -> Expr {
+    Expr::exists(subquery)
+}
+
+/// Builds a ParadeDB `ANTI` join predicate: `col NOT IN (subquery)`.
+#[must_use]
+pub fn anti_not_in(col: impl IntoColumnRef, subquery: SelectStatement) -> Expr {
+    Expr::col(col).not_in_subquery(subquery)
+}
+
+/// Builds a ParadeDB `ANTI` join predicate: `NOT EXISTS (subquery)`.
+#[must_use]
+pub fn anti_not_exists(subquery: SelectStatement) -> Expr {
+    Expr::exists(subquery).not()
 }
 
 /// Emits `(pdb.score(left_key) + pdb.score(right_key))`.
