@@ -176,12 +176,14 @@ impl ExplainPlan {
     }
 
     /// Returns `true` if the plan contains a ParadeDB `Custom Scan` node
-    /// (such as `Custom Scan (ParadeDB Base Scan)` or `ParadeDB Join Scan`).
+    /// (`ParadeDB Base Scan`, `ParadeDB Join Scan`, or `ParadeDB Aggregate Scan`).
     ///
     /// Accepts both PostgreSQL `EXPLAIN` TEXT and `FORMAT JSON` output.
     #[must_use]
     pub fn uses_paradedb_scan(&self) -> bool {
-        self.uses_paradedb_base_scan() || self.uses_paradedb_join_scan()
+        self.uses_paradedb_base_scan()
+            || self.uses_paradedb_join_scan()
+            || self.uses_paradedb_aggregate_scan()
     }
 
     /// Returns `true` if the plan contains `ParadeDB Base Scan`.
@@ -207,6 +209,23 @@ impl ExplainPlan {
         self.text_contains("ParadeDB Join Scan")
     }
 
+    /// Returns `true` if the plan contains `ParadeDB Aggregate Scan`.
+    ///
+    /// Standalone `pdb.agg` and `pdb.combine_agg` queries push down as
+    /// `Custom Scan (ParadeDB Aggregate Scan)` (whereas window facets
+    /// `pdb.agg(...) OVER ()` push down as `ParadeDB Base Scan`).
+    ///
+    /// Matches TEXT (`Custom Scan (ParadeDB Aggregate Scan)`) and JSON
+    /// (`"Custom Plan Provider": "ParadeDB Aggregate Scan"`) plans.
+    #[must_use]
+    pub fn uses_paradedb_aggregate_scan(&self) -> bool {
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Custom Plan Provider", "ParadeDB Aggregate Scan")
+                || json_tree_contains(&json, "ParadeDB Aggregate Scan");
+        }
+        self.text_contains("ParadeDB Aggregate Scan")
+    }
+
     /// Returns `true` if the plan contains a PostgreSQL `Seq Scan` fallback.
     ///
     /// Matches TEXT (`Seq Scan on ...`) and JSON (`"Node Type": "Seq Scan"`) plans.
@@ -228,17 +247,41 @@ impl ExplainPlan {
     /// `Execution` are still accepted.
     #[must_use]
     pub fn uses_top_k(&self) -> bool {
+        self.top_k_scan_count() > 0
+    }
+
+    /// Counts the number of ParadeDB Top-K scan nodes (`TopKScanExecState`) in the plan.
+    ///
+    /// Useful for hybrid RRF queries, where both the BM25 branch and the vector branch
+    /// must execute with `TopKScanExecState` (`top_k_scan_count() >= 2`).
+    #[must_use]
+    pub fn top_k_scan_count(&self) -> usize {
         if let Some(json) = self.parsed_json() {
-            return json_tree_has_string(&json, "Exec Method", "TopKScanExecState")
-                || json_tree_has_string(&json, "Execution", "TopKScanExecState")
-                || json_tree_contains(&json, "TopKScanExecState")
-                || json_tree_contains(&json, "ParadeDB TopK");
+            return json_tree_count_top_k(&json);
         }
-        self.lines.iter().any(|line| {
-            line.contains("TopKScanExecState")
-                || line.contains("ParadeDB TopK")
-                || line.contains("Exec Method: TopK")
-        })
+        self.lines
+            .iter()
+            .map(|line| {
+                let c = line.matches("TopKScanExecState").count();
+                if c > 0 {
+                    c
+                } else if line.contains("ParadeDB TopK") || line.contains("Exec Method: TopK") {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    /// Returns `true` if the plan contains a non-Top-K `NormalScanExecState` node.
+    #[must_use]
+    pub fn uses_normal_scan(&self) -> bool {
+        if let Some(json) = self.parsed_json() {
+            return json_tree_has_string(&json, "Exec Method", "NormalScanExecState")
+                || json_tree_contains(&json, "NormalScanExecState");
+        }
+        self.text_contains("NormalScanExecState")
     }
 
     /// Returns `true` if the plan reports `Scores: true` on a ParadeDB scan.
@@ -283,12 +326,44 @@ impl ExplainPlan {
         Ok(())
     }
 
+    /// Asserts ParadeDB Aggregate Scan pushdown (`Custom Scan (ParadeDB Aggregate Scan)`)
+    /// without falling back to a PostgreSQL `Seq Scan`.
+    pub fn assert_paradedb_aggregate_scan(&self) -> Result<(), String> {
+        if self.uses_seq_scan() {
+            return Err(format!(
+                "expected ParadeDB Aggregate Scan pushdown, but plan fell back to Seq Scan:\n{}",
+                self.text()
+            ));
+        }
+        if !self.uses_paradedb_aggregate_scan() {
+            return Err(format!(
+                "expected ParadeDB Aggregate Scan in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
+        Ok(())
+    }
+
     /// Asserts ParadeDB pushdown with Top-K execution (`TopKScanExecState`).
     pub fn assert_top_k_pushdown(&self) -> Result<(), String> {
         self.assert_paradedb_pushdown()?;
         if !self.uses_top_k() {
             return Err(format!(
                 "expected Top-K pushdown (TopKScanExecState) in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Asserts ParadeDB pushdown with at least `min_count` Top-K scan nodes
+    /// (`TopKScanExecState`). For two-branch hybrid RRF (BM25 + vector), pass `2`.
+    pub fn assert_top_k_scan_count(&self, min_count: usize) -> Result<(), String> {
+        self.assert_paradedb_pushdown()?;
+        let found = self.top_k_scan_count();
+        if found < min_count {
+            return Err(format!(
+                "expected at least {min_count} TopKScanExecState nodes in EXPLAIN output (found {found}):\n{}",
                 self.text()
             ));
         }
@@ -320,6 +395,24 @@ fn json_tree_has_string(value: &serde_json::Value, key: &str, expected: &str) ->
             .iter()
             .any(|child| json_tree_has_string(child, key, expected)),
         _ => false,
+    }
+}
+
+fn json_tree_count_top_k(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => {
+            let c = text.matches("TopKScanExecState").count();
+            if c > 0 {
+                c
+            } else if text.contains("ParadeDB TopK") {
+                1
+            } else {
+                0
+            }
+        }
+        serde_json::Value::Object(map) => map.values().map(json_tree_count_top_k).sum(),
+        serde_json::Value::Array(items) => items.iter().map(json_tree_count_top_k).sum(),
+        _ => 0,
     }
 }
 
