@@ -53,3 +53,4 @@ jobs:
         run: |
           cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
           cargo run -p sea-orm-paradedb --example mock_items_search --all-features
+          cargo run -p sea-orm-paradedb --example facets_vector_hybrid --all-features
