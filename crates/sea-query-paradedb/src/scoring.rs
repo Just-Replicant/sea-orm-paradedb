@@ -582,10 +582,23 @@ pub fn validate_select_limit(select: &SelectStatement) -> Result<(), ValidationE
             context: "pdb.score / pdb.explain_score",
         });
     }
+    if crate::agg::sql_has_pdb_agg(&sql) && !has_pred {
+        return Err(ValidationError::MissingParadeDbPredicate {
+            context: "pdb.agg / window facets",
+        });
+    }
     crate::agg::validate_sql_agg_visibility(&sql)?;
     crate::vector::validate_sql_vector_order(&sql)?;
-    if crate::vector::sql_has_vector_distance(&sql) && !sql_has_top_level_limit(&sql) {
+    let has_vector = crate::vector::sql_has_vector_distance(&sql);
+    let has_limit = sql_has_top_level_limit(&sql);
+    if has_vector && !has_limit {
         return Err(ValidationError::MissingVectorLimit);
+    }
+    if has_pred && !has_score && !has_vector && has_limit {
+        let order_keys = crate::vector::sql_order_by_key_count(&sql);
+        if order_keys > 0 {
+            crate::vector::validate_field_top_k_keys(order_keys)?;
+        }
     }
     if (has_snippet || has_score) && !sql_has_top_level_limit(&sql) {
         let context = if has_snippet {

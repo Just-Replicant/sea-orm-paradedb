@@ -1282,6 +1282,24 @@ pub fn combine_agg(inner: AggExpr) -> Result<CombineAggExpr, ValidationError> {
     })
 }
 
+/// Returns `true` if `sql` contains any `pdb.agg(...)` invocation.
+#[must_use]
+pub fn sql_has_pdb_agg(sql: &str) -> bool {
+    !sql_extract_agg_visibilities(sql).is_empty()
+}
+
+/// Validates that `select` has a ParadeDB search predicate (or `.pdb_all(key)`) for
+/// `pdb.agg(...)` / window facets and that every `pdb.agg` call shares one visibility mode.
+pub fn validate_select_for_agg(select: &SelectStatement) -> Result<(), ValidationError> {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    if !crate::scoring::select_has_paradedb_predicate(select) {
+        return Err(ValidationError::MissingParadeDbPredicate {
+            context: "pdb.agg / window facets",
+        });
+    }
+    validate_sql_agg_visibility(&sql)
+}
+
 /// Validates that every `pdb.agg(...)` call in `select` uses the same visibility mode.
 ///
 /// Omitting the second argument to `pdb.agg` is equivalent to `'transaction'`.

@@ -9,7 +9,9 @@
 //! use sea_query_paradedb::vector::{self, UnfilteredAnnShape};
 //! use sea_query_paradedb::indexing::VectorMetric;
 //!
-//! let dist = Expr::col(Alias::new("embedding")).cosine_distance(vec![0.1_f32, 0.2, 0.3]);
+//! let dist = Expr::col(Alias::new("embedding"))
+//!     .try_cosine_distance(vec![0.1_f32, 0.2, 0.3])
+//!     .unwrap();
 //! let mut select = Query::select();
 //! select
 //!     .column(Alias::new("id"))
@@ -62,6 +64,16 @@ pub enum UnfilteredAnnShape {
 }
 
 /// Right-hand side of a vector distance operator (`<->`, `<=>`, `<#>`).
+///
+/// # `pdb.vector` vs `pgvector` (`vector`) casting
+///
+/// Bare Rust collections (`Vec<f32>`, `&[f32]`, `[f32; N]`, `Vec<f64>`, `&[f64]`) convert into
+/// [`VectorRhs::ParadeDb`] and cast to `$1::pdb.vector` (ParadeDB's native vector type).
+///
+/// If your column uses `pgvector` (`vector(N)` with `vector_*_ops`), wrap the query vector with
+/// [`pgvector_rhs`], [`PgVector`], [`distance_with_opclass`] with [`VectorOpClass::PgVector`],
+/// or [`expr_rhs`] (for a bound `pgvector::Vector` when the `vector` Cargo feature is enabled)
+/// so PostgreSQL receives `$1::vector` instead of `$1::pdb.vector`.
 #[derive(Debug, Clone)]
 pub enum VectorRhs {
     /// Bound vector literal cast to `pdb.vector` (`$1::pdb.vector`).
@@ -72,6 +84,29 @@ pub enum VectorRhs {
     Subquery(Box<SelectStatement>),
     /// Pre-built SeaQuery expression (e.g. a bound `pgvector::Vector` value).
     Expr(Expr),
+}
+
+/// Explicit wrapper for a ParadeDB native `pdb.vector` right-hand side (`$1::pdb.vector`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParadeDbVector(pub Vec<f32>);
+
+impl IntoPdbVector for ParadeDbVector {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::ParadeDb(self.0)
+    }
+}
+
+/// Explicit wrapper for a `pgvector` `vector` right-hand side (`$1::vector`).
+///
+/// Use this wrapper (or [`pgvector_rhs`]) when querying a `vector(N)` column indexed with
+/// `vector_*_ops` instead of ParadeDB's native `pdb.vector(N)` type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgVector(pub Vec<f32>);
+
+impl IntoPdbVector for PgVector {
+    fn into_pdb_vector(self) -> VectorRhs {
+        VectorRhs::PgVector(self.0)
+    }
 }
 
 impl VectorRhs {
@@ -111,6 +146,10 @@ impl VectorRhs {
 }
 
 /// Types accepted as the right-hand side of vector distance operators.
+///
+/// Bare `Vec<f32>`, `&[f32]`, `[f32; N]`, `Vec<f64>`, and `&[f64]` always cast to
+/// `::pdb.vector`. For `pgvector` (`vector(N)`) columns, pass [`PgVector`],
+/// [`pgvector_rhs`], or [`expr_rhs`] instead.
 pub trait IntoPdbVector {
     /// Converts `self` into a [`VectorRhs`].
     fn into_pdb_vector(self) -> VectorRhs;
@@ -285,12 +324,15 @@ pub fn distance_expr(
     ))
 }
 
-/// Appends `ORDER BY distance_expr ASC NULLS LAST[, tiebreakers ASC...]` to `select`.
+/// Appends `ORDER BY distance_expr ASC NULLS LAST, <tiebreakers ASC...>` to `select`.
 ///
 /// Validates:
 /// - No `pdb.score(...)` / `pdb.explain_score(...)` is present on `select`
 ///   ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
-/// - At most 4 tiebreaker columns are supplied ([`ValidationError::TooManyVectorTiebreakers`]).
+/// - No vector distance predicate is present in `WHERE`
+///   ([`ValidationError::WhereVectorDistanceUnsupported`]).
+/// - At least 1 indexed tiebreaker column (such as `id`) and at most 4 tiebreakers are supplied
+///   ([`ValidationError::InvalidVectorOrder`], [`ValidationError::TooManyVectorTiebreakers`]).
 pub fn order_by_distance<I, C>(
     select: &mut SelectStatement,
     distance_expr: Expr,
@@ -303,10 +345,17 @@ where
     if select_has_score(select) {
         return Err(ValidationError::ScoreAndVectorOrderUnsupported);
     }
+    validate_no_where_vector_distance(select)?;
     let tiebreaks: Vec<_> = tiebreakers
         .into_iter()
         .map(IntoColumnRef::into_column_ref)
         .collect();
+    if tiebreaks.is_empty() {
+        return Err(ValidationError::InvalidVectorOrder(
+            "vector distance ORDER BY requires at least one indexed tiebreaker column (such as id)"
+                .into(),
+        ));
+    }
     if tiebreaks.len() > MAX_VECTOR_TIEBREAKERS {
         return Err(ValidationError::TooManyVectorTiebreakers {
             count: tiebreaks.len(),
@@ -368,19 +417,22 @@ pub fn filter_distance_threshold(
     }
     validate_select_vector_order(&inner_top_k)?;
 
+    validate_no_where_vector_distance(&inner_top_k)?;
+
     let sub_alias = Alias::new("pdb_vector_candidates");
     let dist_col = Expr::col((sub_alias.clone(), Alias::new(distance_alias)));
     let pred = if inclusive {
-        dist_col.lte(max_distance)
+        dist_col.clone().lte(max_distance)
     } else {
-        dist_col.lt(max_distance)
+        dist_col.clone().lt(max_distance)
     };
 
     let mut outer = Query::select();
     outer
         .expr(Expr::cust("*"))
         .from_subquery(inner_top_k, sub_alias)
-        .and_where(pred);
+        .and_where(pred)
+        .order_by_expr(dist_col, Order::Asc);
     Ok(outer)
 }
 
@@ -416,7 +468,11 @@ pub(crate) fn sql_has_vector_distance(sql: &str) -> bool {
 #[must_use]
 pub fn select_has_where_vector_distance(select: &SelectStatement) -> bool {
     let (sql, _) = select.build(PostgresQueryBuilder);
-    let stripped = strip_sql_quotes(&sql);
+    sql_has_where_vector_distance(&sql)
+}
+
+pub(crate) fn sql_has_where_vector_distance(sql: &str) -> bool {
+    let stripped = strip_sql_quotes(sql);
     let upper = stripped.to_ascii_uppercase();
     let Some(where_pos) = upper.find(" WHERE ") else {
         return false;
@@ -432,6 +488,26 @@ pub fn select_has_where_vector_distance(select: &SelectStatement) -> bool {
     where_clause.contains(OP_L2_DISTANCE)
         || where_clause.contains(OP_COSINE_DISTANCE)
         || where_clause.contains(OP_INNER_PRODUCT)
+}
+
+/// Rejects any `SelectStatement` that places a vector distance operator (`<->`, `<=>`, `<#>`)
+/// inside its `WHERE` clause.
+pub fn validate_no_where_vector_distance(select: &SelectStatement) -> Result<(), ValidationError> {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    validate_sql_no_where_vector_distance(&sql)
+}
+
+pub(crate) fn validate_sql_no_where_vector_distance(sql: &str) -> Result<(), ValidationError> {
+    if sql_has_where_vector_distance(sql) {
+        return Err(ValidationError::WhereVectorDistanceUnsupported);
+    }
+    Ok(())
+}
+
+/// Returns the number of top-level `ORDER BY` keys in `sql` (or `0` if there is no `ORDER BY`).
+#[must_use]
+pub(crate) fn sql_order_by_key_count(sql: &str) -> usize {
+    extract_top_level_order_by(sql).map_or(0, |clause| split_top_level_commas(clause).len())
 }
 
 /// Rejects any `SelectStatement` that combines `pdb.score` / `pdb.explain_score`
@@ -463,6 +539,7 @@ pub fn validate_select_vector_order(select: &SelectStatement) -> Result<(), Vali
 
 pub(crate) fn validate_sql_vector_order(sql: &str) -> Result<(), ValidationError> {
     validate_sql_no_score_and_vector(sql)?;
+    validate_sql_no_where_vector_distance(sql)?;
     let Some(order_clause) = extract_top_level_order_by(sql) else {
         return Ok(());
     };

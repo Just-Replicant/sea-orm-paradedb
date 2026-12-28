@@ -439,6 +439,7 @@ impl RrfBuilder {
                     if !select_has_paradedb_predicate(&branch_select) {
                         branch_select.and_where(Expr::col(key.clone()).pdb_search(search::all()));
                     }
+                    vector::validate_no_where_vector_distance(&branch_select)?;
                     let dist_expr = vector::distance(column, metric, rhs)?;
                     let rank_expr =
                         build_rank_over_expr(dist_expr.clone(), "ASC NULLS LAST", &tiebreakers);
@@ -460,7 +461,7 @@ impl RrfBuilder {
             cte.query(branch_select).table_name(Alias::new(&name));
             with_clause.cte(cte);
 
-            let w = format_f64(branch.weight);
+            let w = format_rrf_weight(branch.weight);
             let k = self.k;
             let mut part = Query::select();
             part.column(key.clone())
@@ -523,6 +524,17 @@ impl RrfBuilder {
         let query = self.build()?;
         Ok(query.build(PostgresQueryBuilder))
     }
+}
+
+/// Formats a positive finite RRF branch weight as a PostgreSQL numeric literal
+/// (always including a decimal point when whole, e.g. `1.0`) so PostgreSQL never
+/// performs integer division in `weight / (k + "rank")`.
+fn format_rrf_weight(weight: f64) -> String {
+    let mut s = format_f64(weight);
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.push_str(".0");
+    }
+    s
 }
 
 fn build_rank_over_expr(primary: Expr, dir: &str, tiebreakers: &[ColumnRef]) -> Expr {

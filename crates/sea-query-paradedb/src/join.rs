@@ -9,7 +9,8 @@
 //!
 //! ```
 //! use sea_query::{Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query};
-//! use sea_query_paradedb::join::{self, JoinPushdown};
+//! use sea_query_paradedb::expr::ParadeDbExpr;
+//! use sea_query_paradedb::join;
 //!
 //! let combined_score = join::score_sum((Alias::new("items"), Alias::new("id")), (Alias::new("brands"), Alias::new("id")));
 //! let mut select = Query::select();
@@ -22,6 +23,10 @@
 //!         Expr::col((Alias::new("items"), Alias::new("brand_id")))
 //!             .equals((Alias::new("brands"), Alias::new("id"))),
 //!     )
+//!     .and_where(
+//!         Expr::col((Alias::new("items"), Alias::new("description"))).pdb_match_any("shoes"),
+//!     )
+//!     .and_where(Expr::col((Alias::new("brands"), Alias::new("name"))).pdb_match_any("acme"))
 //!     .order_by_expr(combined_score, Order::Desc)
 //!     .limit(10);
 //!
@@ -35,9 +40,12 @@ use sea_query::{ColumnRef, Expr, IntoColumnRef, PostgresQueryBuilder, SelectStat
 
 use crate::error::ValidationError;
 use crate::indexing::VectorMetric;
-use crate::scoring::{self, select_has_limit};
+use crate::scoring::{self, select_has_limit, select_has_paradedb_predicate};
 use crate::tokenizer::format_f64;
-use crate::vector::{MAX_VECTOR_TIEBREAKERS, validate_no_score_and_vector};
+use crate::vector::{
+    MAX_VECTOR_TIEBREAKERS, validate_no_score_and_vector, validate_no_where_vector_distance,
+    validate_select_vector_order,
+};
 
 /// A `(left_table, left_col)` to `(right_table, right_col)` join key pair.
 pub type JoinKeyPair = ((String, String), (String, String));
@@ -195,6 +203,11 @@ impl JoinPushdown {
                 ));
             }
         }
+        if self.join_keys.is_empty() {
+            return Err(ValidationError::InvalidJoinConfig(
+                "JoinPushdown requires at least one indexed join key pair (.join_key(...))".into(),
+            ));
+        }
         for ((lt, lc), (rt, rc)) in &self.join_keys {
             if lt.trim().is_empty()
                 || lc.trim().is_empty()
@@ -204,6 +217,11 @@ impl JoinPushdown {
                 return Err(ValidationError::InvalidJoinConfig(
                     "join key table and column names must not be empty".into(),
                 ));
+            }
+            if !self.tables.iter().any(|t| t == lt) || !self.tables.iter().any(|t| t == rt) {
+                return Err(ValidationError::InvalidJoinConfig(format!(
+                    "join key tables ({lt:?}, {rt:?}) must be registered via .table(...)"
+                )));
             }
         }
         if !self.is_aggregate {
@@ -265,21 +283,73 @@ impl JoinPushdown {
     }
 
     /// Validates both this descriptor and a concrete SeaQuery [`SelectStatement`].
+    ///
+    /// Enforces:
+    /// - All descriptor invariants via [`Self::validate`] (at least two tables, at least one
+    ///   indexed join key pair, valid score/vector ordering).
+    /// - A real `JOIN` clause on `select`.
+    /// - Declared join key columns appear in the rendered SQL.
+    /// - A ParadeDB search predicate on `select` (remember: **every scored table in a ParadeDB
+    ///   join must have its own ParadeDB search predicate**, such as `col ||| ...` or
+    ///   `id @@@ pdb.all()`, or ParadeDB will reject `pdb.score(...)`).
+    /// - A top-level `LIMIT` for row-returning joins (aggregate-only joins may omit `LIMIT`).
+    /// - No score+vector combination, valid vector `ORDER BY`, and no `WHERE` distance predicate.
     pub fn validate_select(&self, select: &SelectStatement) -> Result<(), ValidationError> {
         self.validate()?;
-        if !self.is_aggregate {
-            require_limit(select)?;
+        if !select_has_join(select) {
+            return Err(ValidationError::InvalidJoinConfig(
+                "ParadeDB join pushdown requires a JOIN clause on the query".into(),
+            ));
+        }
+        if !select_has_paradedb_predicate(select) {
+            return Err(ValidationError::MissingParadeDbPredicate {
+                context: "ParadeDB join pushdown",
+            });
+        }
+        let (sql, _) = select.build(PostgresQueryBuilder);
+        for ((lt, lc), (rt, rc)) in &self.join_keys {
+            let left_col = format!(r#""{lc}""#);
+            let right_col = format!(r#""{rc}""#);
+            if !sql.contains(&left_col) || !sql.contains(&right_col) {
+                return Err(ValidationError::InvalidJoinConfig(format!(
+                    "declared join key ({lt}.{lc} = {rt}.{rc}) must appear in the JOIN query"
+                )));
+            }
+        }
+        if !self.is_aggregate && !select_has_limit(select) {
+            return Err(ValidationError::MissingJoinLimit);
         }
         validate_no_score_and_vector(select)?;
+        validate_select_vector_order(select)?;
+        validate_no_where_vector_distance(select)?;
         Ok(())
     }
 }
 
-/// Rejects a row-returning join [`SelectStatement`] that has no top-level `LIMIT`.
+/// Validates a row-returning ParadeDB join [`SelectStatement`]:
+///
+/// - Requires a `JOIN` clause on the query.
+/// - Requires a ParadeDB search predicate (each scored table must carry its own ParadeDB
+///   predicate such as `col ||| ...` or `id @@@ pdb.all()`).
+/// - Requires a top-level `LIMIT` ([`ValidationError::MissingJoinLimit`]).
+/// - Rejects score+vector combinations and `WHERE` vector distance predicates.
 pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
+    if !select_has_join(select) {
+        return Err(ValidationError::InvalidJoinConfig(
+            "ParadeDB join pushdown requires a JOIN clause on the query".into(),
+        ));
+    }
+    if !select_has_paradedb_predicate(select) {
+        return Err(ValidationError::MissingParadeDbPredicate {
+            context: "ParadeDB join pushdown",
+        });
+    }
     if !select_has_limit(select) {
         return Err(ValidationError::MissingJoinLimit);
     }
+    validate_no_score_and_vector(select)?;
+    validate_select_vector_order(select)?;
+    validate_no_where_vector_distance(select)?;
     Ok(())
 }
 
@@ -296,6 +366,10 @@ pub(crate) fn sql_has_join(sql: &str) -> bool {
 }
 
 /// Emits `(pdb.score(left_key) + pdb.score(right_key))`.
+///
+/// Each scored table must have its own ParadeDB search predicate (e.g. `col ||| ...` or
+/// `id @@@ pdb.all()`) in `WHERE` so ParadeDB can evaluate both `pdb.score(...)` calls.
+/// Prefer `INNER JOIN` when you need `ParadeDB Join Scan` on `pg_search` 0.28.x.
 #[must_use]
 pub fn score_sum(left_key: impl IntoColumnRef, right_key: impl IntoColumnRef) -> Expr {
     let left = scoring::score(left_key);
@@ -334,6 +408,10 @@ pub fn score_sum_weighted(terms: &[(ColumnRef, f64)]) -> Result<Expr, Validation
 }
 
 /// Emits `COALESCE(pdb.score(key), 0)` for the nullable side of an outer join.
+///
+/// Note: every scored table still requires its own ParadeDB search predicate, and on
+/// `pg_search` 0.28.x a `LEFT JOIN` with `COALESCE(pdb.score(...), 0)` may fall back to a
+/// PostgreSQL hash join instead of `ParadeDB Join Scan`.
 #[must_use]
 pub fn outer_score(key: impl IntoColumnRef) -> Expr {
     let score = scoring::score(key);

@@ -335,8 +335,9 @@ pub enum ValidationError {
     #[error("invalid pdb.snippet_positions payload: {0}")]
     InvalidSnippetPositions(String),
 
-    /// A search-result projection requested a Phase 5 feature such as vector distance.
-    #[error("search result projection `{0}` is not supported in this crate version")]
+    /// A search-result projection requested a column (such as `distance`) whose expression
+    /// was not supplied on `ParadeDbProjection`.
+    #[error("search result projection `{0}` requires a matching expression on ParadeDbProjection")]
     UnsupportedSearchProjection(&'static str),
 
     /// A `pdb.agg` specification was malformed (empty field, invalid bounds, or non-object JSON).
@@ -394,6 +395,12 @@ pub enum ValidationError {
     /// Outer-query vector distance threshold was NaN or infinite.
     #[error("invalid vector distance threshold {0}: must be finite")]
     InvalidDistanceThreshold(f64),
+
+    /// A vector distance operator (`<->`, `<=>`, `<#>`) was placed inside `WHERE`.
+    #[error(
+        "ParadeDB does not push vector distance predicates in WHERE; order by distance ASC NULLS LAST with LIMIT and wrap with vector::filter_distance_threshold() for an outer threshold"
+    )]
+    WhereVectorDistanceUnsupported,
 
     /// A vector distance `ORDER BY` query is missing a `LIMIT`.
     #[error("vector distance ORDER BY requires a LIMIT for ParadeDB ANN pushdown")]

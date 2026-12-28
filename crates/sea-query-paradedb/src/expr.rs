@@ -421,32 +421,50 @@ pub trait ParadeDbExpr: Sized {
 
     /// Emits `(self <-> rhs)` (Euclidean / L2 vector distance).
     ///
+    /// Bare `Vec<f32>` / slices cast to `::pdb.vector`; wrap with
+    /// [`crate::vector::pgvector_rhs`] or [`crate::vector::PgVector`] for `pgvector` columns.
+    ///
     /// # Panics
     ///
-    /// Panics if `rhs` is an invalid vector; use [`Self::try_l2_distance`] for fallible input.
+    /// Panics if `rhs` is empty, exceeds 16,000 dimensions, or contains NaN/infinity.
+    /// Prefer [`Self::try_l2_distance`] at API boundaries.
     fn l2_distance(self, rhs: impl IntoPdbVector) -> Expr;
 
     /// Emits `(self <=> rhs)` (cosine vector distance).
     ///
+    /// Bare `Vec<f32>` / slices cast to `::pdb.vector`; wrap with
+    /// [`crate::vector::pgvector_rhs`] or [`crate::vector::PgVector`] for `pgvector` columns.
+    ///
     /// # Panics
     ///
-    /// Panics if `rhs` is an invalid vector; use [`Self::try_cosine_distance`] for fallible input.
+    /// Panics if `rhs` is empty, exceeds 16,000 dimensions, or contains NaN/infinity.
+    /// Prefer [`Self::try_cosine_distance`] at API boundaries.
     fn cosine_distance(self, rhs: impl IntoPdbVector) -> Expr;
 
     /// Emits `(self <#> rhs)` (negative inner product vector distance).
     ///
+    /// Bare `Vec<f32>` / slices cast to `::pdb.vector`; wrap with
+    /// [`crate::vector::pgvector_rhs`] or [`crate::vector::PgVector`] for `pgvector` columns.
+    ///
     /// # Panics
     ///
-    /// Panics if `rhs` is an invalid vector; use [`Self::try_inner_product`] for fallible input.
+    /// Panics if `rhs` is empty, exceeds 16,000 dimensions, or contains NaN/infinity.
+    /// Prefer [`Self::try_inner_product`] at API boundaries.
     fn inner_product(self, rhs: impl IntoPdbVector) -> Expr;
 
     /// Fallible version of [`Self::l2_distance`] validating vector dimensions and finiteness.
+    ///
+    /// Preferred over [`Self::l2_distance`] at API boundaries.
     fn try_l2_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
 
     /// Fallible version of [`Self::cosine_distance`] validating vector dimensions and finiteness.
+    ///
+    /// Preferred over [`Self::cosine_distance`] at API boundaries.
     fn try_cosine_distance(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
 
     /// Fallible version of [`Self::inner_product`] validating vector dimensions and finiteness.
+    ///
+    /// Preferred over [`Self::inner_product`] at API boundaries.
     fn try_inner_product(self, rhs: impl IntoPdbVector) -> Result<Expr, ValidationError>;
 }
 
