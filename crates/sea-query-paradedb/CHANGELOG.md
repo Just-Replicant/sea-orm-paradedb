@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-28
 
 ### Added
 - Typed `agg` module: `pdb.agg($1::jsonb)` standalone aggregates, `pdb.agg(...) OVER ()` window facets, `pdb.combine_agg`, and `AggregateVisibility` consistency validation.

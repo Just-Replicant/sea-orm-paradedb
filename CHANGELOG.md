@@ -5,7 +5,7 @@ All notable changes to this workspace are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-28
 
 ### Added
 - **Phase 5 — Facets, Vector ANN, Hybrid RRF & Join Pushdown**:
@@ -21,7 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `validate_select_vector_order` now requires explicit `NULLS LAST` (rejecting hand-written `ORDER BY distance ASC` without `NULLS LAST`).
 - `ParadeDbSelectExt::pdb_unfiltered_ann` with `UnfilteredAnnShape::NoWhere` now rejects queries that already contain a `WHERE` clause.
 - `join::require_limit` and `JoinPushdown::validate_select` now accept vector distance `ORDER BY` on `INNER` and `SEMI` joins per ParadeDB 0.28.3 docs while rejecting vector-only outer/cross joins.
-- Live Phase 5 tests and `examples/facets_vector_hybrid.rs` now assert `EXPLAIN` pushdown plans (including both unfiltered ANN shapes, facets, and `ParadeDB Join Scan`) and clean up test tables even on failure.
+- Hybrid RRF (`hybrid::rrf`) now binds each vector branch's query vector once and reuses that exact `$N` placeholder in both `RANK() OVER (...)` and `ORDER BY ...`, preserving ParadeDB's `TopKScanExecState` on the vector branch instead of falling back to `NormalScanExecState` + `Sort`.
+- `ExplainPlan::uses_paradedb_scan()` now recognizes `Custom Scan (ParadeDB Aggregate Scan)` via `uses_paradedb_aggregate_scan()` / `assert_paradedb_aggregate_scan()` (for standalone `pdb.agg` and `pdb.combine_agg`), and adds `top_k_scan_count()`, `uses_normal_scan()`, and `assert_top_k_scan_count(n)` for hybrid Top-K verification.
+- `JoinPushdown::validate_select` and `join::require_limit` now properly validate ParadeDB `SEMI` (`IN (SELECT ...)` / `EXISTS (SELECT ...)`) and `ANTI` (`NOT IN (SELECT ...)` / `NOT EXISTS (SELECT ...)`) join shapes alongside explicit `JOIN` clauses, and add `join::semi_in`, `semi_exists`, `anti_not_in`, and `anti_not_exists` helpers.
+- `ParadeDbSelectExt::pdb_order_by_distance`, `pdb_order_by_distance_with_tiebreaks`, and `vector::order_by_distance` now require `limit: u64` (`limit == 0` returns `ValidationError::MissingVectorLimit`), ensuring ParadeDB's vector index is used.
+- Added SQL `FILTER (WHERE ...)` SeaORM aggregate helpers (`pdb_agg_filtered_as`, `pdb_agg_over_filtered_as`, `pdb_combine_agg_over_filtered_as`) and `Select::pdb_filter_distance_threshold`.
+- Live Phase 5 tests now use panic-safe async cleanup (`with_cleanup`) so assertions/panics never leave temporary tables behind, add live coverage for JSON `metadata.color` facets, native `COUNT(*)` + `.pdb_all()` `EXPLAIN`, vector join `ORDER BY`, and `SEMI`/`ANTI` joins, and `examples/facets_vector_hybrid.rs` now `EXPLAIN`s Hybrid RRF Top-K pushdown on both branches.
 
 ## [0.1.0] - Unreleased
 

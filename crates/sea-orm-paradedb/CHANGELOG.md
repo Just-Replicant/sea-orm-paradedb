@@ -1,9 +1,10 @@
 # Changelog
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-28
 
 ### Added
-- `ParadeDbSelectExt` Phase 5 helpers: `pdb_agg_as`, `pdb_agg_over_as`, `pdb_combine_agg_over_as`, `pdb_select_distance`, `pdb_order_by_distance`, `pdb_order_by_distance_with_tiebreaks`, `pdb_order_by_top_k`, `pdb_unfiltered_ann`, `pdb_join_require_limit`, and `pdb_join_validate`.
+- `ParadeDbSelectExt` Phase 5 helpers: `pdb_agg_as`, `pdb_agg_filtered_as`, `pdb_agg_over_as`, `pdb_agg_over_filtered_as`, `pdb_combine_agg_over_as`, `pdb_combine_agg_over_filtered_as`, `pdb_select_distance`, `pdb_order_by_distance`, `pdb_order_by_distance_with_tiebreaks`, `pdb_filter_distance_threshold`, `pdb_order_by_top_k`, `pdb_unfiltered_ann`, `pdb_join_require_limit`, and `pdb_join_validate`.
+- `ExplainPlan::uses_paradedb_aggregate_scan`, `assert_paradedb_aggregate_scan`, `top_k_scan_count`, `uses_normal_scan`, and `assert_top_k_scan_count`.
 - `ParadeDbColumnExt` fallible and infallible vector distance helpers (`try_cosine_distance`, `try_l2_distance`, `try_inner_product`, etc.).
 - `ParadeDbEntityExt::pdb_rrf` and `hybrid::execute_rrf` for SeaORM hybrid Reciprocal Rank Fusion execution.
 - `#[paradedb(distance)]` projection via `ParadeDbSelectExt::pdb_project` and `ParadeDbProjection::distance`.

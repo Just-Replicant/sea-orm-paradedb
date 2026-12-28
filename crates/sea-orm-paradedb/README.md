@@ -37,16 +37,16 @@ BM25 corpus statistics include every indexed row, including rows hidden by Postg
 
 ## Facets & aggregates (`pdb.agg` / `pdb.combine_agg`)
 
-- **Standalone aggregates**: `Select::pdb_agg_as(spec, visibility, alias)` emits `pdb.agg($1::jsonb[, '<visibility>'])` with the JSON spec bound as `jsonb`.
-- **Window facets**: `Select::pdb_agg_over_as(spec, visibility, alias)` inlines an escaped JSON literal inside `pdb.agg('...') OVER ()` for single-pass Top-K + facet queries.
-- **Grouped cross-group facets**: `Select::pdb_combine_agg_over_as(spec, visibility, alias)` emits `pdb.combine_agg(pdb.agg('...')) OVER ()` (rejecting `filter` aggregates in favor of `Agg::value_count`).
+- **Standalone aggregates**: `Select::pdb_agg_as` / `pdb_agg_filtered_as` emit `pdb.agg($1::jsonb[, '<visibility>']) [FILTER (WHERE ...)]` with the JSON spec bound as `jsonb`.
+- **Window facets**: `Select::pdb_agg_over_as` / `pdb_agg_over_filtered_as` inline an escaped JSON literal inside `pdb.agg('...') [FILTER (WHERE ...)] OVER ()` for single-pass Top-K + facet queries.
+- **Grouped cross-group facets**: `Select::pdb_combine_agg_over_as` / `pdb_combine_agg_over_filtered_as` emit `pdb.combine_agg(pdb.agg('...') [FILTER (WHERE ...)]) [FILTER (WHERE ...)] OVER ()` (rejecting `filter` aggregates in favor of `Agg::value_count`).
 - **Opt-in aggregate pushdown**: Call `.pdb_all(key)` when a query has no other ParadeDB lexical predicate so ParadeDB can push down `pdb.agg` and SQL aggregates. All `pdb.agg` calls in one query must share a single `AggregateVisibility`.
 
 ## Vector ANN search & distance thresholds
 
-- **Distance expressions & ordering**: Use `Column::try_cosine_distance` / `try_l2_distance` / `try_inner_product`, `Select::pdb_select_distance`, and `Select::pdb_order_by_distance` (which emits `ASC NULLS LAST` plus indexed tiebreakers and enforces `<= 4` tiebreakers).
+- **Distance expressions & ordering**: Use `Column::try_cosine_distance` / `try_l2_distance` / `try_inner_product`, `Select::pdb_select_distance`, and `Select::pdb_order_by_distance` (which emits `ASC NULLS LAST`, requires indexed tiebreakers `<= 4`, and requires a non-zero `LIMIT` so ParadeDB uses the vector index).
 - **Unfiltered ANN**: `Select::pdb_unfiltered_ann` supports both `UnfilteredAnnShape::NoWhere` (rejecting queries that already have a `WHERE` clause) and `UnfilteredAnnShape::PdbAll` (adding `WHERE key @@@ pdb.all()`).
-- **Distance thresholds**: ParadeDB does not push distance predicates in `WHERE`. Take Top-K in the inner query and wrap it with `vector::filter_distance_threshold(inner, "distance", max_distance, inclusive)`.
+- **Distance thresholds**: ParadeDB does not push distance predicates in `WHERE`. Take Top-K in the inner query and wrap it with `Select::pdb_filter_distance_threshold("distance", max_distance, inclusive)` (or `vector::filter_distance_threshold`).
 - **Strict validation**: `validate_select_vector_order` rejects `DESC`, `NULLS FIRST`, missing `NULLS LAST`, `WHERE` distance predicates, and mixing `pdb.score` with vector distance `ORDER BY`.
 
 ## Hybrid Reciprocal Rank Fusion (RRF)
@@ -65,7 +65,7 @@ Use `join::JoinPushdown`, `join::require_limit`, `join::score_sum`, and `join::o
 
 ## Diagnostics and `EXPLAIN` pushdown
 
-Async helpers live in `sea_orm_paradedb::diagnostics`, including `explain`, `explain_with`, `version_info`, `indexes`, `verify_index`, and `verify_all_indexes`. Use `ExplainPlan::assert_paradedb_pushdown`, `assert_top_k_pushdown`, `assert_scores_enabled`, and `uses_paradedb_join_scan` to assert ParadeDB Custom Scan pushdown in integration tests.
+Async helpers live in `sea_orm_paradedb::diagnostics`, including `explain`, `explain_with`, `version_info`, `indexes`, `verify_index`, and `verify_all_indexes`. Use `ExplainPlan::assert_paradedb_pushdown`, `assert_paradedb_aggregate_scan`, `assert_top_k_pushdown`, `assert_top_k_scan_count`, `assert_scores_enabled`, `uses_paradedb_join_scan`, and `uses_paradedb_aggregate_scan` to assert ParadeDB Custom Scan pushdown in integration tests.
 
 ## Examples
 
