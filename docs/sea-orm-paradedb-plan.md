@@ -1,6 +1,6 @@
 # sea-orm-paradedb: Architecture & Implementation Plan
 
-Best-practice blueprint for the published Rust ParadeDB integration crates for SeaORM 2.0 and SeaQuery 1.0. This repository is the published project: `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. The design follows ParadeDB's official ORM integrations (especially drizzle-paradedb) and `pg_search` 0.28.3 SQL syntax on PostgreSQL 15–19. NestRS 7.0 lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md) and starts after `sea-orm-paradedb` 0.2.0 is on crates.io.
+Best-practice blueprint for the published Rust ParadeDB integration crates for SeaORM 2.0 and SeaQuery 1.0. This repository is the published project: `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. The design follows ParadeDB's official ORM integrations (especially drizzle-paradedb) and `pg_search` 0.28.3 SQL syntax on PostgreSQL 15–19. NestRS 7.0.16 lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md) and starts after `sea-orm-paradedb` 0.2.0 is on crates.io.
 
 **Sources:**
 
@@ -894,7 +894,7 @@ services:
 
 ## 9. Companion Boundary
 
-This repository publishes `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. NestRS 7.0 integration lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md). That companion depends on the crates.io versions of these crates. This workspace keeps MSRV 1.94 and leaves TLS to the application. NestRS 1.100 and `tls-rustls-aws-lc-rs` belong to the companion repository.
+This repository publishes `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. NestRS 7.0.16 integration lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md). That companion depends on the crates.io versions of these crates. This workspace keeps MSRV 1.94 and leaves TLS to the application. NestRS 1.100 and `tls-rustls-aws-lc-rs` belong to the companion repository.
 
 Score and snippet helpers ship in 0.1.0. The companion starts after `sea-orm-paradedb` 0.2.0 is published, because Path B needs facets, vector distances, and hybrid RRF from this crate.
 
