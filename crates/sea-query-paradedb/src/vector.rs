@@ -455,6 +455,20 @@ pub fn select_has_vector_distance(select: &SelectStatement) -> bool {
     sql_has_vector_distance(&sql)
 }
 
+/// Returns `true` if the rendered SQL's top-level `ORDER BY` contains a vector distance
+/// operator (`<->`, `<=>`, or `<#>`).
+#[must_use]
+pub fn select_has_vector_order(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_vector_order(&sql)
+}
+
+/// Returns `true` if `sql`'s top-level `ORDER BY` contains a vector distance operator.
+#[must_use]
+pub(crate) fn sql_has_vector_order(sql: &str) -> bool {
+    extract_top_level_order_by(sql).is_some_and(sql_has_vector_distance)
+}
+
 /// Returns `true` if `sql` contains a vector distance operator (`<->`, `<=>`, `<#>`).
 #[must_use]
 pub(crate) fn sql_has_vector_distance(sql: &str) -> bool {

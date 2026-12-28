@@ -43,8 +43,8 @@ use crate::indexing::VectorMetric;
 use crate::scoring::{self, select_has_limit, select_has_paradedb_predicate};
 use crate::tokenizer::format_f64;
 use crate::vector::{
-    MAX_VECTOR_TIEBREAKERS, validate_no_score_and_vector, validate_no_where_vector_distance,
-    validate_select_vector_order,
+    MAX_VECTOR_TIEBREAKERS, select_has_vector_order, validate_no_score_and_vector,
+    validate_no_where_vector_distance, validate_select_vector_order,
 };
 
 /// A `(left_table, left_col)` to `(right_table, right_col)` join key pair.
@@ -254,6 +254,15 @@ impl JoinPushdown {
             }
         }
         if let Some(vec_order) = &self.vector_order {
+            if !matches!(
+                self.join_type,
+                None | Some(JoinType::Inner | JoinType::Semi)
+            ) {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+                        .into(),
+                ));
+            }
             if vec_order.table.trim().is_empty() || vec_order.column.trim().is_empty() {
                 return Err(ValidationError::InvalidJoinConfig(
                     "JoinVectorOrder table and column names must not be empty".into(),
@@ -291,7 +300,10 @@ impl JoinPushdown {
     /// - Declared join key columns appear in the rendered SQL.
     /// - A ParadeDB search predicate on `select` (remember: **every scored table in a ParadeDB
     ///   join must have its own ParadeDB search predicate**, such as `col ||| ...` or
-    ///   `id @@@ pdb.all()`, or ParadeDB will reject `pdb.score(...)`).
+    ///   `id @@@ pdb.all()`, or ParadeDB will reject `pdb.score(...)`), OR a vector distance
+    ///   `ORDER BY` (`<->`, `<=>`, `<#>`) in ascending `NULLS LAST` order on an `INNER` or
+    ///   `SEMI` join (per ParadeDB 0.28.3 join pushdown docs; note `pg_search` 0.28.0 did not
+    ///   yet push down vector-only joins).
     /// - A top-level `LIMIT` for row-returning joins (aggregate-only joins may omit `LIMIT`).
     /// - No score+vector combination, valid vector `ORDER BY`, and no `WHERE` distance predicate.
     pub fn validate_select(&self, select: &SelectStatement) -> Result<(), ValidationError> {
@@ -301,10 +313,23 @@ impl JoinPushdown {
                 "ParadeDB join pushdown requires a JOIN clause on the query".into(),
             ));
         }
-        if !select_has_paradedb_predicate(select) {
+        let has_lexical = select_has_paradedb_predicate(select);
+        let has_vector_order = select_has_vector_order(select);
+        if !has_lexical && !has_vector_order {
             return Err(ValidationError::MissingParadeDbPredicate {
                 context: "ParadeDB join pushdown",
             });
+        }
+        if has_vector_order
+            && (!matches!(
+                self.join_type,
+                None | Some(JoinType::Inner | JoinType::Semi)
+            ) || select_has_non_inner_join(select))
+        {
+            return Err(ValidationError::InvalidJoinConfig(
+                "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+                    .into(),
+            ));
         }
         let (sql, _) = select.build(PostgresQueryBuilder);
         for ((lt, lc), (rt, rc)) in &self.join_keys {
@@ -329,20 +354,32 @@ impl JoinPushdown {
 /// Validates a row-returning ParadeDB join [`SelectStatement`]:
 ///
 /// - Requires a `JOIN` clause on the query.
-/// - Requires a ParadeDB search predicate (each scored table must carry its own ParadeDB
-///   predicate such as `col ||| ...` or `id @@@ pdb.all()`).
+/// - Requires either a ParadeDB lexical search predicate (each scored table must carry its own
+///   predicate such as `col ||| ...` or `id @@@ pdb.all()`) OR a vector distance `ORDER BY`
+///   (`<->`, `<=>`, `<#>`) in ascending `NULLS LAST` order on an `INNER` or `SEMI` join
+///   (per ParadeDB 0.28.3 join pushdown docs; note `pg_search` 0.28.0 did not yet push down
+///   vector-only joins).
 /// - Requires a top-level `LIMIT` ([`ValidationError::MissingJoinLimit`]).
-/// - Rejects score+vector combinations and `WHERE` vector distance predicates.
+/// - Rejects score+vector combinations, invalid vector `ORDER BY`, and `WHERE` vector
+///   distance predicates.
 pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
     if !select_has_join(select) {
         return Err(ValidationError::InvalidJoinConfig(
             "ParadeDB join pushdown requires a JOIN clause on the query".into(),
         ));
     }
-    if !select_has_paradedb_predicate(select) {
+    let has_lexical = select_has_paradedb_predicate(select);
+    let has_vector_order = select_has_vector_order(select);
+    if !has_lexical && !has_vector_order {
         return Err(ValidationError::MissingParadeDbPredicate {
             context: "ParadeDB join pushdown",
         });
+    }
+    if has_vector_order && select_has_non_inner_join(select) {
+        return Err(ValidationError::InvalidJoinConfig(
+            "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+                .into(),
+        ));
     }
     if !select_has_limit(select) {
         return Err(ValidationError::MissingJoinLimit);
@@ -351,6 +388,18 @@ pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
     validate_select_vector_order(select)?;
     validate_no_where_vector_distance(select)?;
     Ok(())
+}
+
+fn select_has_non_inner_join(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    let upper = sql.to_ascii_uppercase();
+    upper.contains(" LEFT JOIN ")
+        || upper.contains(" LEFT OUTER JOIN ")
+        || upper.contains(" RIGHT JOIN ")
+        || upper.contains(" RIGHT OUTER JOIN ")
+        || upper.contains(" FULL JOIN ")
+        || upper.contains(" FULL OUTER JOIN ")
+        || upper.contains(" CROSS JOIN ")
 }
 
 /// Returns `true` if the rendered SQL contains a `JOIN` clause.

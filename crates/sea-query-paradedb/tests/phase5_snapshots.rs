@@ -855,3 +855,90 @@ fn vector_order_validation_requires_explicit_nulls_last() {
         Err(ValidationError::InvalidVectorOrder(_))
     ));
 }
+
+#[test]
+fn join_validation_accepts_vector_order_on_inner_join_and_rejects_outer_join() {
+    let dist = Expr::col((Alias::new("items"), Alias::new("embedding")))
+        .try_cosine_distance(vec![0.1_f32, 0.2, 0.3])
+        .unwrap();
+
+    // INNER JOIN with vector distance ORDER BY ASC NULLS LAST and no lexical predicate passes (0.28.3)
+    let mut vec_inner = Query::select();
+    vec_inner
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .inner_join(
+            Alias::new("brands"),
+            Expr::col((Alias::new("items"), Alias::new("brand_id")))
+                .equals((Alias::new("brands"), Alias::new("id"))),
+        )
+        .order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::Last)
+        .order_by((Alias::new("items"), Alias::new("id")), Order::Asc)
+        .limit(10);
+    assert!(join::require_limit(&vec_inner).is_ok());
+
+    let jp = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .join_type(JoinType::Inner)
+        .join_key("items", "brand_id", "brands", "id")
+        .vector_order(JoinVectorOrder {
+            table: "items".into(),
+            column: "embedding".into(),
+            metric: VectorMetric::Cosine,
+            tiebreakers: vec![("items".into(), "id".into())],
+        })
+        .limit(10);
+    assert!(jp.validate_select(&vec_inner).is_ok());
+
+    // LEFT JOIN with vector-only ORDER BY is rejected
+    let mut vec_left = Query::select();
+    vec_left
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .left_join(
+            Alias::new("brands"),
+            Expr::col((Alias::new("items"), Alias::new("brand_id")))
+                .equals((Alias::new("brands"), Alias::new("id"))),
+        )
+        .order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::Last)
+        .limit(10);
+    assert!(matches!(
+        join::require_limit(&vec_left),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+
+    let jp_left = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .join_type(JoinType::Left)
+        .join_key("items", "brand_id", "brands", "id")
+        .vector_order(JoinVectorOrder {
+            table: "items".into(),
+            column: "embedding".into(),
+            metric: VectorMetric::Cosine,
+            tiebreakers: vec![("items".into(), "id".into())],
+        })
+        .limit(10);
+    assert!(matches!(
+        jp_left.validate_select(&vec_left),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+
+    // INNER JOIN with vector ORDER BY missing NULLS LAST is rejected
+    let mut vec_missing_nulls = Query::select();
+    vec_missing_nulls
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .inner_join(
+            Alias::new("brands"),
+            Expr::col((Alias::new("items"), Alias::new("brand_id")))
+                .equals((Alias::new("brands"), Alias::new("id"))),
+        )
+        .order_by_expr(dist, Order::Asc)
+        .limit(10);
+    assert!(matches!(
+        join::require_limit(&vec_missing_nulls),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+}
