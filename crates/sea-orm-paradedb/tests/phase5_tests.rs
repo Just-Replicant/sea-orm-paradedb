@@ -495,3 +495,43 @@ fn unfiltered_ann_shape_a_rejects_existing_where_clause() {
         "expected InvalidVectorOrder when WHERE already exists on Shape A, got {err:?}"
     );
 }
+
+#[test]
+fn standalone_pdb_agg_as_casts_param_to_jsonb_and_rrf_casts_score_to_float8() {
+    let agg_sel = mock_items::Entity::find()
+        .select_only()
+        .pdb_all(mock_items::Column::Id)
+        .pdb_agg_as(
+            Agg::terms("category").size(5),
+            AggregateVisibility::Transaction,
+            "facets",
+        )
+        .unwrap();
+    let agg_sql = agg_sel.build(DbBackend::Postgres).sql;
+    assert!(
+        agg_sql.contains("pdb.agg($1::jsonb)"),
+        "standalone pdb_agg_as must cast JSON parameter to jsonb: {agg_sql}"
+    );
+
+    let (rrf_sql, _) = mock_items::Entity::pdb_rrf()
+        .key(mock_items::Column::Id)
+        .column(mock_items::Column::Description)
+        .text(
+            RrfBranch::bm25()
+                .match_any(mock_items::Column::Description, "shoes")
+                .tiebreak(mock_items::Column::Id)
+                .limit(10),
+        )
+        .vector(
+            RrfBranch::cosine(mock_items::Column::Embedding, vec![0.1_f32, 0.2])
+                .tiebreak(mock_items::Column::Id)
+                .limit(10),
+        )
+        .limit(5)
+        .build_sql()
+        .unwrap();
+    assert!(
+        rrf_sql.contains("SUM(\"weight\")::float8 AS \"score\""),
+        "hybrid RRF must cast fused score to float8: {rrf_sql}"
+    );
+}
