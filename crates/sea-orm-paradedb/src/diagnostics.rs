@@ -356,10 +356,19 @@ impl ExplainPlan {
         Ok(())
     }
 
-    /// Asserts ParadeDB pushdown with at least `min_count` Top-K scan nodes
-    /// (`TopKScanExecState`). For two-branch hybrid RRF (BM25 + vector), pass `2`.
+    /// Asserts at least `min_count` ParadeDB Top-K scan nodes (`TopKScanExecState`).
+    ///
+    /// For two-branch hybrid RRF (BM25 + vector), pass `2`. Unlike
+    /// [`Self::assert_paradedb_pushdown`], this helper allows a PostgreSQL
+    /// `Seq Scan` on the outer hybrid join that fetches projected columns after
+    /// the BM25 and vector Top-K branches have already executed.
     pub fn assert_top_k_scan_count(&self, min_count: usize) -> Result<(), String> {
-        self.assert_paradedb_pushdown()?;
+        if !self.uses_paradedb_scan() {
+            return Err(format!(
+                "expected ParadeDB Custom Scan in EXPLAIN output, got:\n{}",
+                self.text()
+            ));
+        }
         let found = self.top_k_scan_count();
         if found < min_count {
             return Err(format!(

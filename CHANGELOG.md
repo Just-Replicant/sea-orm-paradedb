@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ParadeDbSelectExt::pdb_order_by_distance`, `pdb_order_by_distance_with_tiebreaks`, and `vector::order_by_distance` now require `limit: u64` (`limit == 0` returns `ValidationError::MissingVectorLimit`), ensuring ParadeDB's vector index is used.
 - Added SQL `FILTER (WHERE ...)` SeaORM aggregate helpers (`pdb_agg_filtered_as`, `pdb_agg_over_filtered_as`, `pdb_combine_agg_over_filtered_as`) and `Select::pdb_filter_distance_threshold`.
 - Live Phase 5 tests now use panic-safe async cleanup (`with_cleanup`) so assertions/panics never leave temporary tables behind, add live coverage for JSON `metadata.color` facets, native `COUNT(*)` + `.pdb_all()` `EXPLAIN`, vector join `ORDER BY`, and `SEMI`/`ANTI` joins, and `examples/facets_vector_hybrid.rs` now `EXPLAIN`s Hybrid RRF Top-K pushdown on both branches.
+- `ExplainPlan::assert_top_k_scan_count` now accepts hybrid RRF plans whose outer join seq-scans the source table after both BM25 and vector branches execute with `TopKScanExecState`.
 
 ## [0.1.0] - Unreleased
 

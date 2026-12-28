@@ -284,4 +284,27 @@ fn explain_plan_counts_hybrid_top_k_scans_and_detects_normal_scan() {
     };
     assert_eq!(json_hybrid.top_k_scan_count(), 2);
     assert!(json_hybrid.assert_top_k_scan_count(2).is_ok());
+
+    let hybrid_with_outer_seq_scan = ExplainPlan {
+        lines: vec![
+            "Nested Loop".into(),
+            "  ->  Custom Scan (ParadeDB Base Scan) on items".into(),
+            "        Exec Method: TopKScanExecState".into(),
+            "  ->  Custom Scan (ParadeDB Base Scan) on items".into(),
+            "        Exec Method: TopKScanExecState".into(),
+            "  ->  Seq Scan on items m".into(),
+        ],
+    };
+    assert!(hybrid_with_outer_seq_scan.uses_seq_scan());
+    assert_eq!(hybrid_with_outer_seq_scan.top_k_scan_count(), 2);
+    assert!(
+        hybrid_with_outer_seq_scan
+            .assert_paradedb_pushdown()
+            .is_err()
+    );
+    assert!(
+        hybrid_with_outer_seq_scan
+            .assert_top_k_scan_count(2)
+            .is_ok()
+    );
 }

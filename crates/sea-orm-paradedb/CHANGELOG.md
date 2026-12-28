@@ -15,6 +15,7 @@
 - `execute_rrf` / `Entity::pdb_rrf` now emit `SUM("weight")::float8` so `FromQueryResult` structs with `f64` scores decode cleanly.
 - `pdb_unfiltered_ann(UnfilteredAnnShape::NoWhere)` now rejects queries that already have a `WHERE` clause.
 - `examples/facets_vector_hybrid.rs` now asserts `ParadeDB Join Scan` in live `EXPLAIN` output, and live Phase 5 tests now assert `EXPLAIN` pushdown for standalone/window facets and both unfiltered ANN shapes with reliable table cleanup.
+- `ExplainPlan::assert_top_k_scan_count` now accepts hybrid RRF plans whose outer join seq-scans the source table after both BM25 and vector branches execute with `TopKScanExecState`.
 
 ## [0.1.0] - Unreleased
 
