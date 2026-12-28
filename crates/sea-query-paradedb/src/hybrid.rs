@@ -369,6 +369,7 @@ impl RrfBuilder {
         let mut with_clause = WithClause::new();
         let mut seen_names: Vec<String> = Vec::with_capacity(self.branches.len());
         let mut union_select: Option<SelectStatement> = None;
+        let mut prior_params: usize = 0;
 
         for (name, branch) in self.branches {
             validate_alias(&name)?;
@@ -440,12 +441,23 @@ impl RrfBuilder {
                         branch_select.and_where(Expr::col(key.clone()).pdb_search(search::all()));
                     }
                     vector::validate_no_where_vector_distance(&branch_select)?;
-                    let dist_expr = vector::distance(column, metric, rhs)?;
+                    let rhs_expr = rhs.try_into_expr()?;
+                    let rhs_reuse = reuse_rhs_placeholders(&rhs_expr, prior_params);
+                    let rank_dist_expr = vector::distance_expr(
+                        Expr::col(column.clone()),
+                        metric,
+                        vector::expr_rhs(rhs_expr),
+                    )?;
+                    let order_dist_expr = vector::distance_expr(
+                        Expr::col(column),
+                        metric,
+                        vector::expr_rhs(rhs_reuse),
+                    )?;
                     let rank_expr =
-                        build_rank_over_expr(dist_expr.clone(), "ASC NULLS LAST", &tiebreakers);
+                        build_rank_over_expr(rank_dist_expr, "ASC NULLS LAST", &tiebreakers);
                     branch_select.expr_as(rank_expr, Alias::new("rank"));
                     branch_select.order_by_expr_with_nulls(
-                        dist_expr,
+                        order_dist_expr,
                         Order::Asc,
                         NullOrdering::Last,
                     );
@@ -456,6 +468,7 @@ impl RrfBuilder {
             }
 
             branch_select.limit(branch_limit);
+            prior_params += branch_select.build(PostgresQueryBuilder).1.0.len();
 
             let mut cte = CommonTableExpression::new();
             cte.query(branch_select).table_name(Alias::new(&name));
@@ -549,4 +562,91 @@ fn build_rank_over_expr(primary: Expr, dir: &str, tiebreakers: &[ColumnRef]) -> 
         format!("RANK() OVER (ORDER BY {})", order_parts.join(", ")),
         exprs,
     )
+}
+
+/// Returns a SeaQuery expression that reuses the exact PostgreSQL `$N` parameter
+/// placeholders already bound by `rhs_expr` in the `SELECT` list (starting at
+/// `prior_params + 1`) so the vector query parameter is bound once and reused in both
+/// `RANK() OVER (ORDER BY ...)` and `ORDER BY ...`, preserving ParadeDB's
+/// `TopKScanExecState` on the vector branch.
+fn reuse_rhs_placeholders(rhs_expr: &Expr, prior_params: usize) -> Expr {
+    let (rendered_sql, rendered_vals) = Query::select()
+        .expr(rhs_expr.clone())
+        .build(PostgresQueryBuilder);
+    if rendered_vals.0.is_empty() {
+        return rhs_expr.clone();
+    }
+    let expr_sql = rendered_sql
+        .strip_prefix("SELECT ")
+        .unwrap_or(&rendered_sql);
+    Expr::cust(shift_pg_placeholders(expr_sql, prior_params))
+}
+
+/// Shifts PostgreSQL positional parameter placeholders (`$1`, `$2`, ...) in `sql`
+/// by `offset`, ignoring placeholders inside single- or double-quoted SQL literals.
+fn shift_pg_placeholders(sql: &str, offset: usize) -> String {
+    if offset == 0 {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            out.push(b as char);
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            out.push(b as char);
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Ok(idx) = sql[i + 1..j].parse::<usize>() {
+                out.push('$');
+                out.push_str(&(idx + offset).to_string());
+                i = j;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
 }
