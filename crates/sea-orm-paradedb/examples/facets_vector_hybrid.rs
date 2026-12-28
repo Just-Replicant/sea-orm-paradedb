@@ -22,7 +22,6 @@ use sea_orm_paradedb::join::{self, JoinPushdown, JoinScoreOrder, JoinType};
 use sea_orm_paradedb::prelude::*;
 use sea_orm_paradedb::search;
 use sea_orm_paradedb::tokenizer::{LiteralOptions, SimpleOptions, Tokenizer};
-use sea_orm_paradedb::vector;
 use sea_query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 
 mod mock_items {
@@ -99,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3. Vector ANN + outer-query distance threshold (using fallible try_cosine_distance)
     let query_vec = vec![1.0_f32, 0.2, 0.1, 0.0];
     let dist = mock_items::Column::Embedding.try_cosine_distance(query_vec.clone())?;
-    let inner_ann = mock_items::Entity::find()
+    let thresholded = mock_items::Entity::find()
         .select_only()
         .column(mock_items::Column::Id)
         .column(mock_items::Column::Description)
@@ -110,10 +109,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             VectorMetric::Cosine,
             query_vec.clone(),
             mock_items::Column::Id,
+            20,
         )?
-        .pdb_limit(20)?
-        .into_query();
-    let thresholded = vector::filter_distance_threshold(inner_ann, "distance", 0.35, false)?;
+        .pdb_filter_distance_threshold("distance", 0.35, false)?;
     let (vec_sql, _) = thresholded.build(PostgresQueryBuilder);
     println!("=== VECTOR ANN + OUTER THRESHOLD ===\n{vec_sql}\n");
 
@@ -271,89 +269,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-    // Run Hybrid RRF live and confirm "Sleek running shoes" ranks first
-    let live_rrf = sea_orm_paradedb::hybrid::rrf()
-        .from(Alias::new("p5_example_items"))
-        .key(Alias::new("id"))
-        .column(Alias::new("description"))
-        .shared_filter(Expr::col(Alias::new("in_stock")).eq(true))
-        .k(60)
-        .text(
-            RrfBranch::bm25()
-                .match_any(Alias::new("description"), "running shoes")
-                .tiebreak(Alias::new("id"))
-                .limit(10)
-                .weight(1.0),
-        )
-        .vector(
-            RrfBranch::cosine(Alias::new("embedding"), query_vec)
-                .tiebreak(Alias::new("id"))
-                .limit(10)
-                .weight(0.7),
-        )
-        .limit(5);
-    let hits: Vec<HybridHit> = execute_rrf(&db, live_rrf).await?;
-    if hits.first().map(|h| h.description.as_str()) != Some("Sleek running shoes") {
-        return Err(format!("expected Sleek running shoes first in RRF, got {hits:?}").into());
-    }
-    println!(
-        "Live RRF top hit: id={} description={:?} score={:.6}",
-        hits[0].id, hits[0].description, hits[0].score
-    );
+    let live_res: Result<(), Box<dyn std::error::Error>> = async {
+        // Run Hybrid RRF live, confirm "Sleek running shoes" ranks first, and EXPLAIN Top-K on both branches
+        let make_live_rrf = || {
+            sea_orm_paradedb::hybrid::rrf()
+                .from(Alias::new("p5_example_items"))
+                .key(Alias::new("id"))
+                .column(Alias::new("description"))
+                .shared_filter(Expr::col(Alias::new("in_stock")).eq(true))
+                .k(60)
+                .text(
+                    RrfBranch::bm25()
+                        .match_any(Alias::new("description"), "running shoes")
+                        .tiebreak(Alias::new("id"))
+                        .limit(10)
+                        .weight(1.0),
+                )
+                .vector(
+                    RrfBranch::cosine(Alias::new("embedding"), query_vec.clone())
+                        .tiebreak(Alias::new("id"))
+                        .limit(10)
+                        .weight(0.7),
+                )
+                .limit(5)
+        };
+        let hits: Vec<HybridHit> = execute_rrf(&db, make_live_rrf()).await?;
+        if hits.first().map(|h| h.description.as_str()) != Some("Sleek running shoes") {
+            return Err(format!("expected Sleek running shoes first in RRF, got {hits:?}").into());
+        }
+        println!(
+            "Live RRF top hit: id={} description={:?} score={:.6}",
+            hits[0].id, hits[0].description, hits[0].score
+        );
 
-    // Run INNER JOIN live and verify ParadeDB Join Scan in EXPLAIN
-    let live_combined = join::score_sum(
-        (Alias::new("p5_example_items"), Alias::new("id")),
-        (Alias::new("p5_example_brands"), Alias::new("id")),
-    );
-    let mut live_join = Query::select();
-    live_join
-        .column((Alias::new("p5_example_items"), Alias::new("id")))
-        .expr_as(live_combined.clone(), Alias::new("score"))
-        .from(Alias::new("p5_example_items"))
-        .inner_join(
-            Alias::new("p5_example_brands"),
-            Expr::col((Alias::new("p5_example_items"), Alias::new("brand_id")))
-                .equals((Alias::new("p5_example_brands"), Alias::new("id"))),
+        let (live_rrf_sql, live_rrf_vals) = make_live_rrf().build_sql()?;
+        let rrf_plan = diagnostics::explain_with(
+            &db,
+            Statement::from_sql_and_values(DbBackend::Postgres, live_rrf_sql, live_rrf_vals),
+            ExplainOptions::default().analyze(true).verbose(true),
         )
-        .and_where(
-            Expr::col((Alias::new("p5_example_items"), Alias::new("description")))
-                .pdb_match_any("running shoes"),
-        )
-        .and_where(
-            Expr::col((Alias::new("p5_example_brands"), Alias::new("name"))).pdb_match_any("acme"),
-        )
-        .order_by_expr(live_combined, sea_query::Order::Desc)
-        .order_by(
+        .await?;
+        println!("Live Hybrid RRF EXPLAIN:\n{}", rrf_plan.text());
+        rrf_plan
+            .assert_top_k_scan_count(2)
+            .map_err(|e| format!("Hybrid RRF Top-K EXPLAIN failed: {e}"))?;
+
+        // Run INNER JOIN live and verify ParadeDB Join Scan in EXPLAIN
+        let live_combined = join::score_sum(
             (Alias::new("p5_example_items"), Alias::new("id")),
-            sea_query::Order::Asc,
+            (Alias::new("p5_example_brands"), Alias::new("id")),
+        );
+        let mut live_join = Query::select();
+        live_join
+            .column((Alias::new("p5_example_items"), Alias::new("id")))
+            .expr_as(live_combined.clone(), Alias::new("score"))
+            .from(Alias::new("p5_example_items"))
+            .inner_join(
+                Alias::new("p5_example_brands"),
+                Expr::col((Alias::new("p5_example_items"), Alias::new("brand_id")))
+                    .equals((Alias::new("p5_example_brands"), Alias::new("id"))),
+            )
+            .and_where(
+                Expr::col((Alias::new("p5_example_items"), Alias::new("description")))
+                    .pdb_match_any("running shoes"),
+            )
+            .and_where(
+                Expr::col((Alias::new("p5_example_brands"), Alias::new("name")))
+                    .pdb_match_any("acme"),
+            )
+            .order_by_expr(live_combined, sea_query::Order::Desc)
+            .order_by(
+                (Alias::new("p5_example_items"), Alias::new("id")),
+                sea_query::Order::Asc,
+            )
+            .limit(5);
+        let (live_join_sql, live_join_vals) = live_join.build(PostgresQueryBuilder);
+        let stmt =
+            Statement::from_sql_and_values(DbBackend::Postgres, live_join_sql, live_join_vals);
+        let rows = db.query_all_raw(stmt.clone()).await?;
+        if rows.is_empty() {
+            return Err("expected at least one row from live INNER JOIN".into());
+        }
+        let join_plan = diagnostics::explain_with(
+            &db,
+            stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
         )
-        .limit(5);
-    let (live_join_sql, live_join_vals) = live_join.build(PostgresQueryBuilder);
-    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, live_join_sql, live_join_vals);
-    let rows = db.query_all_raw(stmt.clone()).await?;
-    if rows.is_empty() {
-        return Err("expected at least one row from live INNER JOIN".into());
-    }
-    let join_plan = diagnostics::explain_with(
-        &db,
-        stmt,
-        ExplainOptions::default().analyze(true).verbose(true),
-    )
-    .await?;
-    println!("Live INNER JOIN EXPLAIN:\n{}", join_plan.text());
+        .await?;
+        println!("Live INNER JOIN EXPLAIN:\n{}", join_plan.text());
 
-    let join_pushdown_ok = join_plan.uses_paradedb_join_scan();
-    db.execute_unprepared("DROP TABLE IF EXISTS p5_example_items CASCADE")
-        .await?;
-    db.execute_unprepared("DROP TABLE IF EXISTS p5_example_brands CASCADE")
-        .await?;
-    if !join_pushdown_ok {
-        return Err(format!(
-            "expected ParadeDB Join Scan in live INNER JOIN EXPLAIN:\n{}",
-            join_plan.text()
-        )
-        .into());
+        if !join_plan.uses_paradedb_join_scan() {
+            return Err(format!(
+                "expected ParadeDB Join Scan in live INNER JOIN EXPLAIN:\n{}",
+                join_plan.text()
+            )
+            .into());
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS p5_example_items CASCADE")
+        .await;
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS p5_example_brands CASCADE")
+        .await;
+    live_res
 }

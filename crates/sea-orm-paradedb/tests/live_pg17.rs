@@ -56,6 +56,50 @@ async fn connect() -> sea_orm::DatabaseConnection {
         .expect("connect to ParadeDB")
 }
 
+/// Future wrapper that catches panics from polling `F` so async live tests can
+/// drop temporary tables and indexes even when an `assert!` or `.unwrap()` panics.
+struct CatchUnwind<F>(std::panic::AssertUnwindSafe<F>);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: structural pin projection to the inner future.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0.0) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+async fn with_cleanup<F>(
+    db: &sea_orm::DatabaseConnection,
+    indexes: &[&str],
+    tables: &[&str],
+    body: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let outcome = CatchUnwind(std::panic::AssertUnwindSafe(body)).await;
+    let manager = SchemaManager::new(db);
+    for idx in indexes {
+        let _ = manager.drop_paradedb_index(idx, true).await;
+    }
+    for tbl in tables {
+        let _ = db
+            .execute_unprepared(&format!("DROP TABLE IF EXISTS \"{tbl}\" CASCADE"))
+            .await;
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 async fn connect_single() -> sea_orm::DatabaseConnection {
     let mut options = ConnectOptions::new(test_url());
     options.max_connections(1);
@@ -1517,39 +1561,41 @@ async fn live_phase5_facets_and_aggregates() {
 
     let db = connect().await;
     let _version = prepare(&db).await;
-    let manager = SchemaManager::new(&db);
     let table = "p5_live_facets_items";
     let idx = "p5_live_facets_items_idx";
 
-    reset_items_table(&db, table).await;
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    manager
-        .create_paradedb_index(
-            ParadeDbIndex::create(idx)
-                .on(table)
-                .key("id")
-                .field(
-                    ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
-                        SimpleOptions::default().stemmer("english"),
-                    )),
-                )
-                .field(
-                    ParadeDbField::col("category")
-                        .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
-                )
-                .field(ParadeDbField::col("rating")),
-        )
-        .await
-        .unwrap();
-    assert_index_ready(&db, idx).await;
+    with_cleanup(&db, &[idx], &[table], async {
+        let manager = SchemaManager::new(&db);
+        reset_items_table(&db, table).await;
+        manager.drop_paradedb_index(idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(idx)
+                    .on(table)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                            SimpleOptions::default().stemmer("english"),
+                        )),
+                    )
+                    .field(
+                        ParadeDbField::col("category")
+                            .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
+                    )
+                    .field(ParadeDbField::col("rating")),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, idx).await;
 
-    let run: Result<(), Box<dyn std::error::Error>> = async {
-        // 1. Standalone pdb.agg($1::jsonb) with ParadeDB predicate + EXPLAIN pushdown check
+        // 1. Standalone pdb.agg($1::jsonb) with ParadeDB predicate -> ParadeDB Aggregate Scan
         let agg_expr = agg::try_agg(
             Agg::terms("category").size(10),
             AggregateVisibility::Transaction,
-        )?
-        .try_into_expr()?;
+        )
+        .unwrap()
+        .try_into_expr()
+        .unwrap();
         let (agg_sql, agg_vals) = Query::select()
             .expr_as(agg_expr, Alias::new("category_facets"))
             .from(Alias::new(table))
@@ -1558,30 +1604,40 @@ async fn live_phase5_facets_and_aggregates() {
         let agg_stmt = Statement::from_sql_and_values(DbBackend::Postgres, agg_sql, agg_vals);
         let agg_row = db
             .query_one_raw(agg_stmt.clone())
-            .await?
-            .ok_or("standalone pdb.agg returned no row")?;
-        let facets_json: serde_json::Value = agg_row.try_get("", "category_facets")?;
-        if facets_json.get("buckets").is_none() {
-            return Err(format!("expected buckets in facets={facets_json}").into());
-        }
+            .await
+            .unwrap()
+            .expect("standalone pdb.agg returned no row");
+        let facets_json: serde_json::Value = agg_row.try_get("", "category_facets").unwrap();
+        assert!(
+            facets_json.get("buckets").is_some(),
+            "expected buckets in facets={facets_json}"
+        );
         let agg_plan = diagnostics::explain_with(
             &db,
             agg_stmt,
             ExplainOptions::default().analyze(true).verbose(true),
         )
-        .await?;
+        .await
+        .unwrap();
         agg_plan
             .assert_paradedb_pushdown()
-            .map_err(|e| format!("standalone pdb.agg EXPLAIN pushdown failed: {e}"))?;
+            .expect("standalone pdb.agg EXPLAIN pushdown failed");
+        agg_plan
+            .assert_paradedb_aggregate_scan()
+            .expect("standalone pdb.agg expected ParadeDB Aggregate Scan");
 
-        // 2. Window facets pdb.agg(...) OVER () with ParadeDB predicate + EXPLAIN pushdown check
-        let total_over =
-            agg::try_agg(Agg::filter_all(), AggregateVisibility::Transaction)?.try_over()?;
+        // 2. Window facets pdb.agg(...) OVER () -> ParadeDB Base Scan
+        let total_over = agg::try_agg(Agg::filter_all(), AggregateVisibility::Transaction)
+            .unwrap()
+            .try_over()
+            .unwrap();
         let cats_over = agg::try_agg(
             Agg::terms("category").size(10),
             AggregateVisibility::Transaction,
-        )?
-        .try_over()?;
+        )
+        .unwrap()
+        .try_over()
+        .unwrap();
         let (win_sql, win_vals) = Query::select()
             .column(Alias::new("id"))
             .expr_as(total_over, Alias::new("total_count"))
@@ -1593,21 +1649,25 @@ async fn live_phase5_facets_and_aggregates() {
             .limit(2)
             .build(PostgresQueryBuilder);
         let win_stmt = Statement::from_sql_and_values(DbBackend::Postgres, win_sql, win_vals);
-        let win_rows = db.query_all_raw(win_stmt.clone()).await?;
-        if win_rows.len() != 2 {
-            return Err(format!("expected 2 window facet rows, got {}", win_rows.len()).into());
-        }
+        let win_rows = db.query_all_raw(win_stmt.clone()).await.unwrap();
+        assert_eq!(win_rows.len(), 2, "expected 2 window facet rows");
         let win_plan = diagnostics::explain_with(
             &db,
             win_stmt,
             ExplainOptions::default().analyze(true).verbose(true),
         )
-        .await?;
+        .await
+        .unwrap();
         win_plan
             .assert_paradedb_pushdown()
-            .map_err(|e| format!("window facet EXPLAIN pushdown failed: {e}"))?;
+            .expect("window facet EXPLAIN pushdown failed");
+        assert!(
+            win_plan.uses_paradedb_base_scan(),
+            "window facets should push down as ParadeDB Base Scan:\n{}",
+            win_plan.text()
+        );
 
-        // 3. Grouped cross-group facet with pdb.combine_agg(pdb.agg(...)) OVER ()
+        // 3. Grouped cross-group facet with pdb.combine_agg(pdb.agg(...)) OVER () + EXPLAIN
         let combine_over = agg::combine_agg(
             agg::try_agg(Agg::value_count("id"), AggregateVisibility::Transaction).unwrap(),
         )
@@ -1626,31 +1686,163 @@ async fn live_phase5_facets_and_aggregates() {
             category: String,
             total: serde_json::Value,
         }
-        let grp_rows = GroupFacetRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            grp_sql,
-            grp_vals,
-        ))
-        .all(&db)
-        .await?;
-        if grp_rows.len() != 2 {
-            return Err(format!("expected 2 categories: {grp_rows:?}").into());
-        }
-        if !grp_rows
-            .iter()
-            .all(|r| !r.category.is_empty() && r.total.get("value").is_some())
-        {
-            return Err(format!("unexpected grouped facet rows: {grp_rows:?}").into());
-        }
-        Ok(())
-    }
+        let grp_stmt = Statement::from_sql_and_values(DbBackend::Postgres, grp_sql, grp_vals);
+        let grp_rows = GroupFacetRow::find_by_statement(grp_stmt.clone())
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(grp_rows.len(), 2, "expected 2 categories: {grp_rows:?}");
+        assert!(
+            grp_rows
+                .iter()
+                .all(|r| !r.category.is_empty() && r.total.get("value").is_some()),
+            "unexpected grouped facet rows: {grp_rows:?}"
+        );
+        let grp_plan = diagnostics::explain_with(
+            &db,
+            grp_stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await
+        .unwrap();
+        grp_plan
+            .assert_paradedb_pushdown()
+            .expect("combine_agg EXPLAIN pushdown failed");
+    })
     .await;
+}
 
-    let _ = manager.drop_paradedb_index(idx, true).await;
-    let _ = db
-        .execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
-        .await;
-    run.unwrap();
+#[tokio::test]
+#[ignore = "requires live ParadeDB PG17 instance (set PARADEDB_TEST_URL)"]
+async fn live_phase5_json_metadata_facets() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::agg::{self, Agg, AggregateVisibility};
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
+    use sea_orm_paradedb::expr::ParadeDbExpr;
+    use sea_orm_paradedb::search;
+    use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+
+    let db = connect().await;
+    let _version = prepare(&db).await;
+    let table = "p5_live_json_facets_items";
+    let idx = "p5_live_json_facets_items_idx";
+
+    with_cleanup(&db, &[idx], &[table], async {
+        let manager = SchemaManager::new(&db);
+        reset_items_table(&db, table).await;
+        manager.drop_paradedb_index(idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(idx)
+                    .on(table)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("metadata")
+                            .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
+                    )
+                    .field(ParadeDbField::col("rating")),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, idx).await;
+
+        let color_agg = agg::try_agg(
+            Agg::terms("metadata.color").size(10),
+            AggregateVisibility::Transaction,
+        )
+        .unwrap()
+        .try_into_expr()
+        .unwrap();
+        let (sql, vals) = Query::select()
+            .expr_as(color_agg, Alias::new("color_facets"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+            .build(PostgresQueryBuilder);
+        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, vals);
+        let row = db
+            .query_one_raw(stmt.clone())
+            .await
+            .unwrap()
+            .expect("JSON metadata.color facet returned no row");
+        let facets_json: serde_json::Value = row.try_get("", "color_facets").unwrap();
+        let buckets = facets_json
+            .get("buckets")
+            .and_then(|v| v.as_array())
+            .expect("expected buckets array in JSON metadata.color facets");
+        assert!(
+            !buckets.is_empty(),
+            "expected non-empty metadata.color buckets: {facets_json}"
+        );
+
+        let plan = diagnostics::explain_with(
+            &db,
+            stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await
+        .unwrap();
+        plan.assert_paradedb_pushdown()
+            .expect("JSON metadata.color facet EXPLAIN pushdown failed");
+        plan.assert_paradedb_aggregate_scan()
+            .expect("JSON metadata.color facet expected ParadeDB Aggregate Scan");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB PG17 instance (set PARADEDB_TEST_URL)"]
+async fn live_phase5_native_count_pdb_all_explain() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
+    use sea_orm_paradedb::expr::ParadeDbExpr;
+    use sea_orm_paradedb::search;
+    use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+
+    let db = connect().await;
+    let _version = prepare(&db).await;
+    let table = "p5_live_count_all_items";
+    let idx = "p5_live_count_all_items_idx";
+
+    with_cleanup(&db, &[idx], &[table], async {
+        let manager = SchemaManager::new(&db);
+        reset_items_table(&db, table).await;
+        manager.drop_paradedb_index(idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(idx)
+                    .on(table)
+                    .key("id")
+                    .field(ParadeDbField::col("rating")),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, idx).await;
+
+        let (sql, vals) = Query::select()
+            .expr_as(Expr::cust("COUNT(*)"), Alias::new("total_rows"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("id")).pdb_search(search::all()))
+            .build(PostgresQueryBuilder);
+        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, vals);
+        let row = db
+            .query_one_raw(stmt.clone())
+            .await
+            .unwrap()
+            .expect("COUNT(*) + pdb.all() returned no row");
+        let count: i64 = row.try_get("", "total_rows").unwrap();
+        assert!(count >= 3, "expected >= 3 rows from fixture, got {count}");
+
+        let plan = diagnostics::explain_with(
+            &db,
+            stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await
+        .unwrap();
+        plan.assert_paradedb_pushdown()
+            .expect("native COUNT(*) + pdb.all() EXPLAIN pushdown failed");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1664,29 +1856,29 @@ async fn live_phase5_vector_ann_and_distance_threshold() {
 
     let db = connect().await;
     let _version = prepare(&db).await;
-    let manager = SchemaManager::new(&db);
     let table = "p5_live_vector_items";
     let idx = "p5_live_vector_items_idx";
 
-    reset_items_table(&db, table).await;
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    manager
-        .create_paradedb_index(
-            ParadeDbIndex::create(idx)
-                .on(table)
-                .key("id")
-                .field(
-                    ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
-                        SimpleOptions::default().stemmer("english"),
-                    )),
-                )
-                .vector(VectorField::col("embedding", VectorMetric::Cosine)),
-        )
-        .await
-        .unwrap();
-    assert_index_ready(&db, idx).await;
+    with_cleanup(&db, &[idx], &[table], async {
+        let manager = SchemaManager::new(&db);
+        reset_items_table(&db, table).await;
+        manager.drop_paradedb_index(idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(idx)
+                    .on(table)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                            SimpleOptions::default().stemmer("english"),
+                        )),
+                    )
+                    .vector(VectorField::col("embedding", VectorMetric::Cosine)),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, idx).await;
 
-    let run: Result<(), Box<dyn std::error::Error>> = async {
         let query_vec = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 
         // Shape A: unfiltered ANN with no WHERE + EXPLAIN Top-K pushdown assertion
@@ -1698,32 +1890,27 @@ async fn live_phase5_vector_ann_and_distance_threshold() {
             query_vec.clone(),
             UnfilteredAnnShape::NoWhere,
             3,
-        )?;
+        )
+        .unwrap();
         let (sql_a, vals_a) = shape_a.build(PostgresQueryBuilder);
         let stmt_a = Statement::from_sql_and_values(DbBackend::Postgres, sql_a, vals_a);
-        let rows_a = db.query_all_raw(stmt_a.clone()).await?;
-        if rows_a.len() != 3 {
-            return Err(format!("Shape A expected 3 rows, got {}", rows_a.len()).into());
-        }
-        let top_id_a: i32 = rows_a[0].try_get("", "id")?;
-        if top_id_a != 1 {
-            return Err(format!(
-                "Shape A exact matching vector row 1 must rank first, got {top_id_a}"
-            )
-            .into());
-        }
+        let rows_a = db.query_all_raw(stmt_a.clone()).await.unwrap();
+        assert_eq!(rows_a.len(), 3, "Shape A expected 3 rows");
+        let top_id_a: i32 = rows_a[0].try_get("", "id").unwrap();
+        assert_eq!(
+            top_id_a, 1,
+            "Shape A exact matching vector row 1 must rank first"
+        );
         let plan_a = diagnostics::explain_with(
             &db,
             stmt_a,
             ExplainOptions::default().analyze(true).verbose(true),
         )
-        .await?;
-        plan_a
-            .assert_paradedb_pushdown()
-            .map_err(|e| format!("Shape A ANN EXPLAIN pushdown failed: {e}"))?;
+        .await
+        .unwrap();
         plan_a
             .assert_top_k_pushdown()
-            .map_err(|e| format!("Shape A ANN EXPLAIN Top-K pushdown failed: {e}"))?;
+            .expect("Shape A ANN EXPLAIN Top-K pushdown failed");
 
         // Shape B: unfiltered ANN with WHERE id @@@ pdb.all() + EXPLAIN Top-K pushdown assertion
         let shape_b = vector::unfiltered_ann_select(
@@ -1734,32 +1921,27 @@ async fn live_phase5_vector_ann_and_distance_threshold() {
             query_vec,
             UnfilteredAnnShape::PdbAll,
             3,
-        )?;
+        )
+        .unwrap();
         let (sql_b, vals_b) = shape_b.clone().build(PostgresQueryBuilder);
         let stmt_b = Statement::from_sql_and_values(DbBackend::Postgres, sql_b, vals_b);
-        let rows_b = db.query_all_raw(stmt_b.clone()).await?;
-        if rows_b.len() != 3 {
-            return Err(format!("Shape B expected 3 rows, got {}", rows_b.len()).into());
-        }
-        let top_id_b: i32 = rows_b[0].try_get("", "id")?;
-        if top_id_b != 1 {
-            return Err(format!("Shape B expected id=1 first, got {top_id_b}").into());
-        }
+        let rows_b = db.query_all_raw(stmt_b.clone()).await.unwrap();
+        assert_eq!(rows_b.len(), 3, "Shape B expected 3 rows");
+        let top_id_b: i32 = rows_b[0].try_get("", "id").unwrap();
+        assert_eq!(top_id_b, 1, "Shape B expected id=1 first");
         let plan_b = diagnostics::explain_with(
             &db,
             stmt_b,
             ExplainOptions::default().analyze(true).verbose(true),
         )
-        .await?;
-        plan_b
-            .assert_paradedb_pushdown()
-            .map_err(|e| format!("Shape B ANN EXPLAIN pushdown failed: {e}"))?;
+        .await
+        .unwrap();
         plan_b
             .assert_top_k_pushdown()
-            .map_err(|e| format!("Shape B ANN EXPLAIN Top-K pushdown failed: {e}"))?;
+            .expect("Shape B ANN EXPLAIN Top-K pushdown failed");
 
         // Outer-query distance threshold with re-applied ORDER BY distance ASC
-        let outer = vector::filter_distance_threshold(shape_b, "distance", 0.05, true)?;
+        let outer = vector::filter_distance_threshold(shape_b, "distance", 0.05, true).unwrap();
         let (outer_sql, outer_vals) = outer.build(PostgresQueryBuilder);
         let outer_rows = db
             .query_all_raw(Statement::from_sql_and_values(
@@ -1767,32 +1949,24 @@ async fn live_phase5_vector_ann_and_distance_threshold() {
                 outer_sql,
                 outer_vals,
             ))
-            .await?;
-        if outer_rows.is_empty() {
-            return Err("expected at least one row within distance threshold 0.05".into());
-        }
+            .await
+            .unwrap();
+        assert!(
+            !outer_rows.is_empty(),
+            "expected at least one row within distance threshold 0.05"
+        );
         let mut prev_dist = f64::NEG_INFINITY;
         for row in &outer_rows {
-            let d: f64 = row.try_get("", "distance")?;
-            if d > 0.05 {
-                return Err(format!("distance {d} exceeded threshold 0.05").into());
-            }
-            if d < prev_dist {
-                return Err(
-                    format!("outer distances must be ascending: {prev_dist} -> {d}").into(),
-                );
-            }
+            let d: f64 = row.try_get("", "distance").unwrap();
+            assert!(d <= 0.05, "distance {d} exceeded threshold 0.05");
+            assert!(
+                d >= prev_dist,
+                "outer distances must be ascending: {prev_dist} -> {d}"
+            );
             prev_dist = d;
         }
-        Ok(())
-    }
+    })
     .await;
-
-    let _ = manager.drop_paradedb_index(idx, true).await;
-    let _ = db
-        .execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
-        .await;
-    run.unwrap();
 }
 
 #[tokio::test]
@@ -1807,143 +1981,136 @@ async fn live_phase5_hybrid_rrf_explain_and_ranking() {
 
     let db = connect().await;
     let _version = prepare(&db).await;
-    let manager = SchemaManager::new(&db);
     let table = "p5_live_hybrid_items";
     let idx = "p5_live_hybrid_items_idx";
 
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
-        .await
-        .unwrap();
-    db.execute_unprepared(&format!(
-        "CREATE TABLE \"{table}\" (
-            id SERIAL PRIMARY KEY,
-            description TEXT NOT NULL,
-            embedding pdb.vector(4) NOT NULL
-        )"
-    ))
-    .await
-    .unwrap();
-    // Row 1 is the closest vector (keyboard), Row 2 is 2nd-closest vector AND #1 BM25 match (running shoes),
-    // Row 3 is far vector with partial BM25 match (running socks).
-    db.execute_unprepared(&format!(
-        "INSERT INTO \"{table}\" (description, embedding) VALUES
-            ('Ergonomic metal keyboard', '[1.0, 0.2, 0.1, 0.0]'),
-            ('Sleek running shoes', '[0.95, 0.25, 0.15, 0.0]'),
-            ('Trail running socks', '[0.1, 0.9, 0.2, 0.0]')"
-    ))
-    .await
-    .unwrap();
-
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    manager
-        .create_paradedb_index(
-            ParadeDbIndex::create(idx)
-                .on(table)
-                .key("id")
-                .field(
-                    ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
-                        SimpleOptions::default().stemmer("english"),
-                    )),
-                )
-                .vector(VectorField::col("embedding", VectorMetric::Cosine)),
-        )
-        .await
-        .unwrap();
-    assert_index_ready(&db, idx).await;
-
-    let query_vec = vec![1.0_f32, 0.2, 0.1, 0.0];
-
-    // Vector-only ranks the nearest keyboard (id=1) first.
-    let vec_only = vector::unfiltered_ann_select(
-        Alias::new(table),
-        Alias::new("id"),
-        Alias::new("embedding"),
-        VectorMetric::Cosine,
-        query_vec.clone(),
-        UnfilteredAnnShape::PdbAll,
-        3,
-    )
-    .unwrap();
-    let (vec_sql, vec_vals) = vec_only.build(PostgresQueryBuilder);
-    let vec_rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            vec_sql,
-            vec_vals,
+    with_cleanup(&db, &[idx], &[table], async {
+        let manager = SchemaManager::new(&db);
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "CREATE TABLE \"{table}\" (
+                id SERIAL PRIMARY KEY,
+                description TEXT NOT NULL,
+                embedding pdb.vector(4) NOT NULL
+            )"
         ))
         .await
         .unwrap();
-    let vec_top_id: i32 = vec_rows[0].try_get("", "id").unwrap();
-    assert_eq!(
-        vec_top_id, 1,
-        "vector-only branch should rank keyboard (id=1) first"
-    );
-
-    // Hybrid RRF with default text weight 1.0 (emitted as 1.0 / (60 + "rank"), NOT integer 1 / ...)
-    // fuses BM25 + vector and ranks "Sleek running shoes" (id=2) first.
-    #[derive(Debug, FromQueryResult)]
-    struct HybridHit {
-        id: i32,
-        description: String,
-        score: f64,
-    }
-    let make_rrf = || {
-        hybrid::rrf()
-            .from(Alias::new(table))
-            .key(Alias::new("id"))
-            .column(Alias::new("description"))
-            .k(60)
-            .text(
-                RrfBranch::bm25()
-                    .match_any(Alias::new("description"), "running shoes")
-                    .tiebreak(Alias::new("id"))
-                    .limit(10)
-                    .weight(1.0),
-            )
-            .vector(
-                RrfBranch::cosine(Alias::new("embedding"), query_vec.clone())
-                    .tiebreak(Alias::new("id"))
-                    .limit(10)
-                    .weight(0.7),
-            )
-            .limit(3)
-    };
-    let hits: Vec<HybridHit> = execute_rrf(&db, make_rrf()).await.unwrap();
-    assert!(hits.len() >= 2, "expected fused hits: {hits:?}");
-    assert_eq!(
-        hits[0].description, "Sleek running shoes",
-        "hybrid RRF must fuse text + vector and outrank keyboard: {hits:?}"
-    );
-    assert_ne!(
-        hits[0].id, vec_top_id,
-        "hybrid RRF must change rank order versus vector-only branch"
-    );
-    assert!(
-        hits[0].score > 0.02,
-        "fused score must include non-zero numeric text weight (~0.0164 + ~0.0113), got {}",
-        hits[0].score
-    );
-
-    // Verify EXPLAIN shows TopKScanExecState on BOTH text and vector branches
-    let (rrf_sql, rrf_vals) = make_rrf().build_sql().unwrap();
-    let explain = diagnostics::explain_with(
-        &db,
-        Statement::from_sql_and_values(DbBackend::Postgres, rrf_sql, rrf_vals),
-        ExplainOptions::default().analyze(true).verbose(true),
-    )
-    .await
-    .unwrap();
-    let topk_count = explain.text().matches("TopKScanExecState").count();
-    assert!(
-        topk_count >= 2,
-        "expected TopKScanExecState on both BM25 and vector branches (found {topk_count}):\n{}",
-        explain.text()
-    );
-
-    manager.drop_paradedb_index(idx, true).await.unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
+        // Row 1 is the closest vector (keyboard), Row 2 is 2nd-closest vector AND #1 BM25 match (running shoes),
+        // Row 3 is far vector with partial BM25 match (running socks).
+        db.execute_unprepared(&format!(
+            "INSERT INTO \"{table}\" (description, embedding) VALUES
+                ('Ergonomic metal keyboard', '[1.0, 0.2, 0.1, 0.0]'),
+                ('Sleek running shoes', '[0.95, 0.25, 0.15, 0.0]'),
+                ('Trail running socks', '[0.1, 0.9, 0.2, 0.0]')"
+        ))
         .await
         .unwrap();
+
+        manager.drop_paradedb_index(idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(idx)
+                    .on(table)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("description").with_tokenizer(Tokenizer::simple(
+                            SimpleOptions::default().stemmer("english"),
+                        )),
+                    )
+                    .vector(VectorField::col("embedding", VectorMetric::Cosine)),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, idx).await;
+
+        let query_vec = vec![1.0_f32, 0.2, 0.1, 0.0];
+
+        // Vector-only ranks the nearest keyboard (id=1) first.
+        let vec_only = vector::unfiltered_ann_select(
+            Alias::new(table),
+            Alias::new("id"),
+            Alias::new("embedding"),
+            VectorMetric::Cosine,
+            query_vec.clone(),
+            UnfilteredAnnShape::PdbAll,
+            3,
+        )
+        .unwrap();
+        let (vec_sql, vec_vals) = vec_only.build(PostgresQueryBuilder);
+        let vec_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                vec_sql,
+                vec_vals,
+            ))
+            .await
+            .unwrap();
+        let vec_top_id: i32 = vec_rows[0].try_get("", "id").unwrap();
+        assert_eq!(
+            vec_top_id, 1,
+            "vector-only branch should rank keyboard (id=1) first"
+        );
+
+        #[derive(Debug, FromQueryResult)]
+        struct HybridHit {
+            id: i32,
+            description: String,
+            score: f64,
+        }
+        let make_rrf = || {
+            hybrid::rrf()
+                .from(Alias::new(table))
+                .key(Alias::new("id"))
+                .column(Alias::new("description"))
+                .k(60)
+                .text(
+                    RrfBranch::bm25()
+                        .match_any(Alias::new("description"), "running shoes")
+                        .tiebreak(Alias::new("id"))
+                        .limit(10)
+                        .weight(1.0),
+                )
+                .vector(
+                    RrfBranch::cosine(Alias::new("embedding"), query_vec.clone())
+                        .tiebreak(Alias::new("id"))
+                        .limit(10)
+                        .weight(0.7),
+                )
+                .limit(3)
+        };
+        let hits: Vec<HybridHit> = execute_rrf(&db, make_rrf()).await.unwrap();
+        assert!(hits.len() >= 2, "expected fused hits: {hits:?}");
+        assert_eq!(
+            hits[0].description, "Sleek running shoes",
+            "hybrid RRF must fuse text + vector and outrank keyboard: {hits:?}"
+        );
+        assert_ne!(
+            hits[0].id, vec_top_id,
+            "hybrid RRF must change rank order versus vector-only branch"
+        );
+        assert!(
+            hits[0].score > 0.02,
+            "fused score must include non-zero numeric text weight (~0.0164 + ~0.0113), got {}",
+            hits[0].score
+        );
+
+        // Verify EXPLAIN shows TopKScanExecState on BOTH text and vector branches
+        let (rrf_sql, rrf_vals) = make_rrf().build_sql().unwrap();
+        let explain = diagnostics::explain_with(
+            &db,
+            Statement::from_sql_and_values(DbBackend::Postgres, rrf_sql, rrf_vals),
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await
+        .unwrap();
+        explain
+            .assert_top_k_scan_count(2)
+            .expect("expected TopKScanExecState on both BM25 and vector branches");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1957,168 +2124,529 @@ async fn live_phase5_join_pushdown_and_explain() {
 
     let db = connect().await;
     let _version = prepare(&db).await;
-    let manager = SchemaManager::new(&db);
     let items_tbl = "p5_live_join_items";
     let brands_tbl = "p5_live_join_brands";
     let items_idx = "p5_live_join_items_idx";
     let brands_idx = "p5_live_join_brands_idx";
 
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{items_tbl}\" CASCADE"))
-        .await
-        .unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{brands_tbl}\" CASCADE"))
-        .await
-        .unwrap();
-    db.execute_unprepared(&format!(
-        "CREATE TABLE \"{brands_tbl}\" (id SERIAL PRIMARY KEY, name TEXT NOT NULL)"
-    ))
-    .await
-    .unwrap();
-    db.execute_unprepared(&format!(
-        "CREATE TABLE \"{items_tbl}\" (id SERIAL PRIMARY KEY, brand_id INTEGER NOT NULL, description TEXT NOT NULL)"
-    ))
-    .await
-    .unwrap();
-    db.execute_unprepared(&format!(
-        "INSERT INTO \"{brands_tbl}\" (name) VALUES ('Acme Athletics'), ('KeyCorp')"
-    ))
-    .await
-    .unwrap();
-    db.execute_unprepared(&format!(
-        "INSERT INTO \"{items_tbl}\" (brand_id, description) VALUES
-            (1, 'Sleek running shoes'),
-            (2, 'Ergonomic metal keyboard')"
-    ))
-    .await
-    .unwrap();
-
-    manager.drop_paradedb_index(brands_idx, true).await.unwrap();
-    manager.drop_paradedb_index(items_idx, true).await.unwrap();
-    manager
-        .create_paradedb_index(
-            ParadeDbIndex::create(brands_idx)
-                .on(brands_tbl)
-                .key("id")
-                .field(
-                    ParadeDbField::col("name")
-                        .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
-                ),
-        )
-        .await
-        .unwrap();
-    manager
-        .create_paradedb_index(
-            ParadeDbIndex::create(items_idx)
-                .on(items_tbl)
-                .key("id")
-                .field(ParadeDbField::col("brand_id"))
-                .field(
-                    ParadeDbField::col("description")
-                        .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
-                ),
-        )
-        .await
-        .unwrap();
-    assert_index_ready(&db, brands_idx).await;
-    assert_index_ready(&db, items_idx).await;
-
-    // 1. INNER JOIN with ParadeDB predicates on BOTH tables -> ParadeDB Join Scan
-    let combined = join::score_sum(
-        (Alias::new(items_tbl), Alias::new("id")),
-        (Alias::new(brands_tbl), Alias::new("id")),
-    );
-    let mut inner_q = Query::select();
-    inner_q
-        .column((Alias::new(items_tbl), Alias::new("id")))
-        .expr_as(combined.clone(), Alias::new("score"))
-        .from(Alias::new(items_tbl))
-        .inner_join(
-            Alias::new(brands_tbl),
-            Expr::col((Alias::new(items_tbl), Alias::new("brand_id")))
-                .equals((Alias::new(brands_tbl), Alias::new("id"))),
-        )
-        .and_where(
-            Expr::col((Alias::new(items_tbl), Alias::new("description")))
-                .pdb_match_any("running shoes"),
-        )
-        .and_where(Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"))
-        .order_by_expr(combined, Order::Desc)
-        .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
-        .limit(5);
-
-    let inner_jp = JoinPushdown::new()
-        .table(items_tbl)
-        .table(brands_tbl)
-        .join_type(JoinType::Inner)
-        .join_key(items_tbl, "brand_id", brands_tbl, "id")
-        .score_order(JoinScoreOrder {
-            terms: vec![
-                (items_tbl.into(), "id".into(), 1.0),
-                (brands_tbl.into(), "id".into(), 1.0),
-            ],
-            outer_coalesce: false,
-        })
-        .limit(5);
-    inner_jp.validate_select(&inner_q).unwrap();
-
-    let (inner_sql, inner_vals) = inner_q.build(PostgresQueryBuilder);
-    let inner_stmt = Statement::from_sql_and_values(DbBackend::Postgres, inner_sql, inner_vals);
-    let inner_rows = db.query_all_raw(inner_stmt.clone()).await.unwrap();
-    assert_eq!(inner_rows.len(), 1);
-    let inner_plan = diagnostics::explain_with(
-        &db,
-        inner_stmt,
-        ExplainOptions::default().analyze(true).verbose(true),
-    )
-    .await
-    .unwrap();
-    assert!(
-        inner_plan.text().contains("ParadeDB Join Scan"),
-        "expected ParadeDB Join Scan for INNER JOIN with predicates on both tables:\n{}",
-        inner_plan.text()
-    );
-
-    // 2. LEFT JOIN with ParadeDB predicates on both tables executes cleanly
-    //    (on pg_search 0.28.x this may use a PostgreSQL hash join instead of ParadeDB Join Scan)
-    let outer_combined = join::outer_score_sum(
-        (Alias::new(items_tbl), Alias::new("id")),
-        (Alias::new(brands_tbl), Alias::new("id")),
-    );
-    let mut left_q = Query::select();
-    left_q
-        .column((Alias::new(items_tbl), Alias::new("id")))
-        .expr_as(outer_combined.clone(), Alias::new("score"))
-        .from(Alias::new(items_tbl))
-        .left_join(
-            Alias::new(brands_tbl),
-            Expr::col((Alias::new(items_tbl), Alias::new("brand_id")))
-                .equals((Alias::new(brands_tbl), Alias::new("id"))),
-        )
-        .and_where(
-            Expr::col((Alias::new(items_tbl), Alias::new("description")))
-                .pdb_match_any("running shoes"),
-        )
-        .and_where(Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"))
-        .order_by_expr(outer_combined, Order::Desc)
-        .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
-        .limit(5);
-    let (left_sql, left_vals) = left_q.build(PostgresQueryBuilder);
-    let left_rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            left_sql,
-            left_vals,
+    with_cleanup(&db, &[items_idx, brands_idx], &[items_tbl, brands_tbl], async {
+        let manager = SchemaManager::new(&db);
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{items_tbl}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{brands_tbl}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "CREATE TABLE \"{brands_tbl}\" (id SERIAL PRIMARY KEY, name TEXT NOT NULL)"
         ))
         .await
         .unwrap();
-    assert_eq!(left_rows.len(), 1);
+        db.execute_unprepared(&format!(
+            "CREATE TABLE \"{items_tbl}\" (id SERIAL PRIMARY KEY, brand_id INTEGER NOT NULL, description TEXT NOT NULL)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO \"{brands_tbl}\" (name) VALUES ('Acme Athletics'), ('KeyCorp')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO \"{items_tbl}\" (brand_id, description) VALUES
+                (1, 'Sleek running shoes'),
+                (2, 'Ergonomic metal keyboard')"
+        ))
+        .await
+        .unwrap();
 
-    manager.drop_paradedb_index(items_idx, true).await.unwrap();
-    manager.drop_paradedb_index(brands_idx, true).await.unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{items_tbl}\" CASCADE"))
+        manager.drop_paradedb_index(brands_idx, true).await.unwrap();
+        manager.drop_paradedb_index(items_idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(brands_idx)
+                    .on(brands_tbl)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("name")
+                            .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                    ),
+            )
+            .await
+            .unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(items_idx)
+                    .on(items_tbl)
+                    .key("id")
+                    .field(ParadeDbField::col("brand_id"))
+                    .field(
+                        ParadeDbField::col("description")
+                            .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                    ),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, brands_idx).await;
+        assert_index_ready(&db, items_idx).await;
+
+        // 1. INNER JOIN with ParadeDB predicates on BOTH tables -> ParadeDB Join Scan
+        let combined = join::score_sum(
+            (Alias::new(items_tbl), Alias::new("id")),
+            (Alias::new(brands_tbl), Alias::new("id")),
+        );
+        let mut inner_q = Query::select();
+        inner_q
+            .column((Alias::new(items_tbl), Alias::new("id")))
+            .expr_as(combined.clone(), Alias::new("score"))
+            .from(Alias::new(items_tbl))
+            .inner_join(
+                Alias::new(brands_tbl),
+                Expr::col((Alias::new(items_tbl), Alias::new("brand_id")))
+                    .equals((Alias::new(brands_tbl), Alias::new("id"))),
+            )
+            .and_where(
+                Expr::col((Alias::new(items_tbl), Alias::new("description")))
+                    .pdb_match_any("running shoes"),
+            )
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"),
+            )
+            .order_by_expr(combined, Order::Desc)
+            .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
+            .limit(5);
+
+        let inner_jp = JoinPushdown::new()
+            .table(items_tbl)
+            .table(brands_tbl)
+            .join_type(JoinType::Inner)
+            .join_key(items_tbl, "brand_id", brands_tbl, "id")
+            .score_order(JoinScoreOrder {
+                terms: vec![
+                    (items_tbl.into(), "id".into(), 1.0),
+                    (brands_tbl.into(), "id".into(), 1.0),
+                ],
+                outer_coalesce: false,
+            })
+            .limit(5);
+        inner_jp.validate_select(&inner_q).unwrap();
+
+        let (inner_sql, inner_vals) = inner_q.build(PostgresQueryBuilder);
+        let inner_stmt = Statement::from_sql_and_values(DbBackend::Postgres, inner_sql, inner_vals);
+        let inner_rows = db.query_all_raw(inner_stmt.clone()).await.unwrap();
+        assert_eq!(inner_rows.len(), 1);
+        let inner_plan = diagnostics::explain_with(
+            &db,
+            inner_stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
         .await
         .unwrap();
-    db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{brands_tbl}\" CASCADE"))
+        assert!(
+            inner_plan.uses_paradedb_join_scan(),
+            "expected ParadeDB Join Scan for INNER JOIN with predicates on both tables:\n{}",
+            inner_plan.text()
+        );
+
+        // 2. LEFT JOIN with ParadeDB predicates on both tables executes cleanly
+        let outer_combined = join::outer_score_sum(
+            (Alias::new(items_tbl), Alias::new("id")),
+            (Alias::new(brands_tbl), Alias::new("id")),
+        );
+        let mut left_q = Query::select();
+        left_q
+            .column((Alias::new(items_tbl), Alias::new("id")))
+            .expr_as(outer_combined.clone(), Alias::new("score"))
+            .from(Alias::new(items_tbl))
+            .left_join(
+                Alias::new(brands_tbl),
+                Expr::col((Alias::new(items_tbl), Alias::new("brand_id")))
+                    .equals((Alias::new(brands_tbl), Alias::new("id"))),
+            )
+            .and_where(
+                Expr::col((Alias::new(items_tbl), Alias::new("description")))
+                    .pdb_match_any("running shoes"),
+            )
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"),
+            )
+            .order_by_expr(outer_combined, Order::Desc)
+            .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
+            .limit(5);
+        let (left_sql, left_vals) = left_q.build(PostgresQueryBuilder);
+        let left_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                left_sql,
+                left_vals,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(left_rows.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB PG17 instance (set PARADEDB_TEST_URL)"]
+async fn live_phase5_vector_join_order_by() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
+    use sea_orm_paradedb::expr::ParadeDbExpr;
+    use sea_orm_paradedb::join::{self, JoinPushdown, JoinType, JoinVectorOrder};
+    use sea_orm_paradedb::vector;
+    use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+
+    let db = connect().await;
+    let _version = prepare(&db).await;
+    let items_tbl = "p5_live_vec_join_items";
+    let brands_tbl = "p5_live_vec_join_brands";
+    let items_idx = "p5_live_vec_join_items_idx";
+    let brands_idx = "p5_live_vec_join_brands_idx";
+
+    with_cleanup(
+        &db,
+        &[items_idx, brands_idx],
+        &[items_tbl, brands_tbl],
+        async {
+            let manager = SchemaManager::new(&db);
+            db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{items_tbl}\" CASCADE"))
+                .await
+                .unwrap();
+            db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{brands_tbl}\" CASCADE"))
+                .await
+                .unwrap();
+            db.execute_unprepared(&format!(
+                "CREATE TABLE \"{brands_tbl}\" (id SERIAL PRIMARY KEY, name TEXT NOT NULL)"
+            ))
+            .await
+            .unwrap();
+            db.execute_unprepared(&format!(
+                "CREATE TABLE \"{items_tbl}\" (
+                id SERIAL PRIMARY KEY,
+                brand_id INTEGER NOT NULL,
+                description TEXT NOT NULL,
+                embedding pdb.vector(4) NOT NULL
+            )"
+            ))
+            .await
+            .unwrap();
+            db.execute_unprepared(&format!(
+                "INSERT INTO \"{brands_tbl}\" (name) VALUES ('Acme Athletics'), ('KeyCorp')"
+            ))
+            .await
+            .unwrap();
+            db.execute_unprepared(&format!(
+                "INSERT INTO \"{items_tbl}\" (brand_id, description, embedding) VALUES
+                (1, 'Trail running socks', '[0.1, 0.9, 0.2, 0.0]'),
+                (1, 'Sleek running shoes', '[1.0, 0.2, 0.1, 0.0]'),
+                (2, 'Ergonomic metal keyboard', '[0.99, 0.2, 0.1, 0.0]')"
+            ))
+            .await
+            .unwrap();
+
+            manager.drop_paradedb_index(brands_idx, true).await.unwrap();
+            manager.drop_paradedb_index(items_idx, true).await.unwrap();
+            manager
+                .create_paradedb_index(
+                    ParadeDbIndex::create(brands_idx)
+                        .on(brands_tbl)
+                        .key("id")
+                        .field(
+                            ParadeDbField::col("name")
+                                .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                        ),
+                )
+                .await
+                .unwrap();
+            manager
+                .create_paradedb_index(
+                    ParadeDbIndex::create(items_idx)
+                        .on(items_tbl)
+                        .key("id")
+                        .field(ParadeDbField::col("brand_id"))
+                        .field(
+                            ParadeDbField::col("description")
+                                .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                        )
+                        .vector(VectorField::col("embedding", VectorMetric::Cosine)),
+                )
+                .await
+                .unwrap();
+            assert_index_ready(&db, brands_idx).await;
+            assert_index_ready(&db, items_idx).await;
+
+            let query_vec = vec![1.0_f32, 0.2, 0.1, 0.0];
+            let dist = vector::cosine_distance(
+                (Alias::new(items_tbl), Alias::new("embedding")),
+                query_vec,
+            )
+            .unwrap();
+
+            let mut vec_join = Query::select();
+            vec_join
+                .column((Alias::new(items_tbl), Alias::new("id")))
+                .column((Alias::new(items_tbl), Alias::new("description")))
+                .from(Alias::new(items_tbl))
+                .inner_join(
+                    Alias::new(brands_tbl),
+                    Expr::col((Alias::new(items_tbl), Alias::new("brand_id")))
+                        .equals((Alias::new(brands_tbl), Alias::new("id"))),
+                )
+                .and_where(
+                    Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"),
+                );
+            vector::order_by_distance(
+                &mut vec_join,
+                dist,
+                [(Alias::new(items_tbl), Alias::new("id"))],
+                5,
+            )
+            .unwrap();
+
+            let jp = JoinPushdown::new()
+                .table(items_tbl)
+                .table(brands_tbl)
+                .join_type(JoinType::Inner)
+                .join_key(items_tbl, "brand_id", brands_tbl, "id")
+                .vector_order(JoinVectorOrder {
+                    table: items_tbl.into(),
+                    column: "embedding".into(),
+                    metric: VectorMetric::Cosine,
+                    tiebreakers: vec![(items_tbl.into(), "id".into())],
+                })
+                .limit(5);
+            jp.validate_select(&vec_join).unwrap();
+            join::require_limit(&vec_join).unwrap();
+
+            let (sql, vals) = vec_join.build(PostgresQueryBuilder);
+            let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, vals);
+            let rows = db.query_all_raw(stmt.clone()).await.unwrap();
+            assert_eq!(rows.len(), 2, "expected 2 Acme items");
+            let top_desc: String = rows[0].try_get("", "description").unwrap();
+            assert_eq!(
+                top_desc, "Sleek running shoes",
+                "nearest Acme vector item must rank first"
+            );
+
+            let plan = diagnostics::explain_with(
+                &db,
+                stmt,
+                ExplainOptions::default().analyze(true).verbose(true),
+            )
+            .await
+            .unwrap();
+            plan.assert_paradedb_pushdown()
+                .expect("vector join ORDER BY EXPLAIN pushdown failed");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB PG17 instance (set PARADEDB_TEST_URL)"]
+async fn live_phase5_semi_and_anti_joins() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::diagnostics::{self, ExplainOptions};
+    use sea_orm_paradedb::expr::ParadeDbExpr;
+    use sea_orm_paradedb::join::{self, JoinPushdown, JoinType};
+    use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query};
+
+    let db = connect().await;
+    let _version = prepare(&db).await;
+    let items_tbl = "p5_live_semi_items";
+    let brands_tbl = "p5_live_semi_brands";
+    let items_idx = "p5_live_semi_items_idx";
+    let brands_idx = "p5_live_semi_brands_idx";
+
+    with_cleanup(&db, &[items_idx, brands_idx], &[items_tbl, brands_tbl], async {
+        let manager = SchemaManager::new(&db);
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{items_tbl}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS \"{brands_tbl}\" CASCADE"))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "CREATE TABLE \"{brands_tbl}\" (id SERIAL PRIMARY KEY, name TEXT NOT NULL)"
+        ))
         .await
         .unwrap();
+        db.execute_unprepared(&format!(
+            "CREATE TABLE \"{items_tbl}\" (id SERIAL PRIMARY KEY, brand_id INTEGER NOT NULL, description TEXT NOT NULL)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO \"{brands_tbl}\" (name) VALUES ('Acme Athletics'), ('KeyCorp')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO \"{items_tbl}\" (brand_id, description) VALUES
+                (1, 'Sleek running shoes'),
+                (2, 'Ergonomic running keyboard')"
+        ))
+        .await
+        .unwrap();
+
+        manager.drop_paradedb_index(brands_idx, true).await.unwrap();
+        manager.drop_paradedb_index(items_idx, true).await.unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(brands_idx)
+                    .on(brands_tbl)
+                    .key("id")
+                    .field(
+                        ParadeDbField::col("name")
+                            .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                    ),
+            )
+            .await
+            .unwrap();
+        manager
+            .create_paradedb_index(
+                ParadeDbIndex::create(items_idx)
+                    .on(items_tbl)
+                    .key("id")
+                    .field(ParadeDbField::col("brand_id"))
+                    .field(
+                        ParadeDbField::col("description")
+                            .with_tokenizer(Tokenizer::simple(SimpleOptions::default())),
+                    ),
+            )
+            .await
+            .unwrap();
+        assert_index_ready(&db, brands_idx).await;
+        assert_index_ready(&db, items_idx).await;
+
+        // 1. SEMI join via IN (SELECT ...)
+        let mut sub_in = Query::select();
+        sub_in
+            .column(Alias::new("id"))
+            .from(Alias::new(brands_tbl))
+            .and_where(Expr::col(Alias::new("name")).pdb_match_any("acme"));
+
+        let mut semi_in_q = Query::select();
+        semi_in_q
+            .column((Alias::new(items_tbl), Alias::new("id")))
+            .column((Alias::new(items_tbl), Alias::new("description")))
+            .from(Alias::new(items_tbl))
+            .and_where(
+                Expr::col((Alias::new(items_tbl), Alias::new("description")))
+                    .pdb_match_any("running"),
+            )
+            .and_where(join::semi_in(
+                (Alias::new(items_tbl), Alias::new("brand_id")),
+                sub_in,
+            ))
+            .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
+            .limit(5);
+
+        let semi_jp = JoinPushdown::new()
+            .table(items_tbl)
+            .table(brands_tbl)
+            .join_type(JoinType::Semi)
+            .join_key(items_tbl, "brand_id", brands_tbl, "id")
+            .limit(5);
+        semi_jp.validate_select(&semi_in_q).unwrap();
+        join::require_limit(&semi_in_q).unwrap();
+
+        let (semi_sql, semi_vals) = semi_in_q.build(PostgresQueryBuilder);
+        let semi_stmt = Statement::from_sql_and_values(DbBackend::Postgres, semi_sql, semi_vals);
+        let semi_rows = db.query_all_raw(semi_stmt.clone()).await.unwrap();
+        assert_eq!(semi_rows.len(), 1, "SEMI IN join should match only Acme item");
+        let desc: String = semi_rows[0].try_get("", "description").unwrap();
+        assert_eq!(desc, "Sleek running shoes");
+
+        let semi_plan = diagnostics::explain_with(
+            &db,
+            semi_stmt,
+            ExplainOptions::default().analyze(true).verbose(true),
+        )
+        .await
+        .unwrap();
+        semi_plan
+            .assert_paradedb_pushdown()
+            .expect("SEMI IN join EXPLAIN pushdown failed");
+
+        // 2. SEMI join via EXISTS (SELECT ...)
+        let mut sub_exists = Query::select();
+        sub_exists
+            .expr(Expr::val(1))
+            .from(Alias::new(brands_tbl))
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("id")))
+                    .equals((Alias::new(items_tbl), Alias::new("brand_id"))),
+            )
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"),
+            );
+
+        let mut semi_exists_q = Query::select();
+        semi_exists_q
+            .column((Alias::new(items_tbl), Alias::new("id")))
+            .from(Alias::new(items_tbl))
+            .and_where(
+                Expr::col((Alias::new(items_tbl), Alias::new("description")))
+                    .pdb_match_any("running"),
+            )
+            .and_where(join::semi_exists(sub_exists))
+            .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
+            .limit(5);
+        semi_jp.validate_select(&semi_exists_q).unwrap();
+
+        let (ex_sql, ex_vals) = semi_exists_q.build(PostgresQueryBuilder);
+        let ex_stmt = Statement::from_sql_and_values(DbBackend::Postgres, ex_sql, ex_vals);
+        let ex_rows = db.query_all_raw(ex_stmt.clone()).await.unwrap();
+        assert_eq!(ex_rows.len(), 1, "SEMI EXISTS join should match only Acme item");
+
+        // 3. ANTI join via NOT EXISTS (SELECT ...)
+        let mut sub_anti = Query::select();
+        sub_anti
+            .expr(Expr::val(1))
+            .from(Alias::new(brands_tbl))
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("id")))
+                    .equals((Alias::new(items_tbl), Alias::new("brand_id"))),
+            )
+            .and_where(
+                Expr::col((Alias::new(brands_tbl), Alias::new("name"))).pdb_match_any("acme"),
+            );
+
+        let mut anti_q = Query::select();
+        anti_q
+            .column((Alias::new(items_tbl), Alias::new("id")))
+            .column((Alias::new(items_tbl), Alias::new("description")))
+            .from(Alias::new(items_tbl))
+            .and_where(
+                Expr::col((Alias::new(items_tbl), Alias::new("description")))
+                    .pdb_match_any("running"),
+            )
+            .and_where(join::anti_not_exists(sub_anti))
+            .order_by((Alias::new(items_tbl), Alias::new("id")), Order::Asc)
+            .limit(5);
+
+        let anti_jp = JoinPushdown::new()
+            .table(items_tbl)
+            .table(brands_tbl)
+            .join_type(JoinType::Anti)
+            .join_key(items_tbl, "brand_id", brands_tbl, "id")
+            .limit(5);
+        anti_jp.validate_select(&anti_q).unwrap();
+
+        let (anti_sql, anti_vals) = anti_q.build(PostgresQueryBuilder);
+        let anti_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                anti_sql,
+                anti_vals,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anti_rows.len(), 1, "ANTI NOT EXISTS join should exclude Acme item");
+        let anti_desc: String = anti_rows[0].try_get("", "description").unwrap();
+        assert_eq!(anti_desc, "Ergonomic running keyboard");
+    })
+    .await;
 }
