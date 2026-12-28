@@ -343,9 +343,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     println!("Live INNER JOIN EXPLAIN:\n{}", join_plan.text());
 
+    let join_pushdown_ok = join_plan.uses_paradedb_join_scan();
     db.execute_unprepared("DROP TABLE IF EXISTS p5_example_items CASCADE")
         .await?;
     db.execute_unprepared("DROP TABLE IF EXISTS p5_example_brands CASCADE")
         .await?;
+    if !join_pushdown_ok {
+        return Err(format!(
+            "expected ParadeDB Join Scan in live INNER JOIN EXPLAIN:\n{}",
+            join_plan.text()
+        )
+        .into());
+    }
     Ok(())
 }
