@@ -16,9 +16,8 @@
 //! select
 //!     .column(Alias::new("id"))
 //!     .expr_as(dist.clone(), Alias::new("distance"))
-//!     .from(Alias::new("mock_items"))
-//!     .limit(5);
-//! vector::order_by_distance(&mut select, dist, [Alias::new("id")]).unwrap();
+//!     .from(Alias::new("mock_items"));
+//! vector::order_by_distance(&mut select, dist, [Alias::new("id")], 5).unwrap();
 //!
 //! let (sql, values) = select.build(PostgresQueryBuilder);
 //! assert!(sql.contains("<=>"));
@@ -324,9 +323,12 @@ pub fn distance_expr(
     ))
 }
 
-/// Appends `ORDER BY distance_expr ASC NULLS LAST, <tiebreakers ASC...>` to `select`.
+/// Appends `ORDER BY distance_expr ASC NULLS LAST, <tiebreakers ASC...> LIMIT <limit>` to `select`.
+///
+/// ParadeDB uses the vector index only when `ORDER BY <distance> ... LIMIT <k>` is present.
 ///
 /// Validates:
+/// - `limit >= 1` ([`ValidationError::MissingVectorLimit`]).
 /// - No `pdb.score(...)` / `pdb.explain_score(...)` is present on `select`
 ///   ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
 /// - No vector distance predicate is present in `WHERE`
@@ -337,11 +339,15 @@ pub fn order_by_distance<I, C>(
     select: &mut SelectStatement,
     distance_expr: Expr,
     tiebreakers: I,
+    limit: u64,
 ) -> Result<(), ValidationError>
 where
     I: IntoIterator<Item = C>,
     C: IntoColumnRef,
 {
+    if limit == 0 {
+        return Err(ValidationError::MissingVectorLimit);
+    }
     if select_has_score(select) {
         return Err(ValidationError::ScoreAndVectorOrderUnsupported);
     }
@@ -366,6 +372,7 @@ where
     for col in tiebreaks {
         select.order_by(col, Order::Asc);
     }
+    select.limit(limit);
     Ok(())
 }
 
@@ -392,8 +399,7 @@ pub fn unfiltered_ann_select(
     if shape == UnfilteredAnnShape::PdbAll {
         select.and_where(Expr::col(key_col.clone()).pdb_search(search::all()));
     }
-    order_by_distance(&mut select, dist, [key_col])?;
-    select.limit(limit);
+    order_by_distance(&mut select, dist, [key_col], limit)?;
     Ok(select)
 }
 
