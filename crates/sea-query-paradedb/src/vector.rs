@@ -567,6 +567,11 @@ pub(crate) fn validate_sql_vector_order(sql: &str) -> Result<(), ValidationError
             "vector distance ORDER BY must use NULLS LAST, not NULLS FIRST".into(),
         ));
     }
+    if !first_upper.contains("NULLS LAST") {
+        return Err(ValidationError::InvalidVectorOrder(
+            "vector distance ORDER BY must explicitly specify NULLS LAST".into(),
+        ));
+    }
     let tiebreaker_count = keys.len().saturating_sub(1);
     if tiebreaker_count > MAX_VECTOR_TIEBREAKERS {
         return Err(ValidationError::TooManyVectorTiebreakers {

@@ -814,3 +814,44 @@ fn cosine_distance_panics_on_nan() {
 fn cosine_distance_panics_on_empty() {
     let _ = Expr::col(Alias::new("e")).cosine_distance(Vec::<f32>::new());
 }
+
+#[test]
+fn vector_order_validation_requires_explicit_nulls_last() {
+    let dist = Expr::col(Alias::new("embedding"))
+        .try_cosine_distance(vec![0.1_f32, 0.2, 0.3])
+        .unwrap();
+
+    // Explicit ASC NULLS LAST passes
+    let mut valid = Query::select();
+    valid
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::Last)
+        .limit(5);
+    assert!(validate_select_vector_order(&valid).is_ok());
+
+    // Hand-written ORDER BY distance ASC (missing NULLS LAST) is rejected
+    let mut missing_nulls = Query::select();
+    missing_nulls
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .order_by_expr(dist.clone(), Order::Asc)
+        .limit(5);
+    assert!(matches!(
+        validate_select_vector_order(&missing_nulls),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+
+    // ORDER BY distance ASC with tiebreaker but missing NULLS LAST is also rejected
+    let mut missing_nulls_tb = Query::select();
+    missing_nulls_tb
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .order_by_expr(dist, Order::Asc)
+        .order_by(Alias::new("id"), Order::Asc)
+        .limit(5);
+    assert!(matches!(
+        validate_select_vector_order(&missing_nulls_tb),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+}
