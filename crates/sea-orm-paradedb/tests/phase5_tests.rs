@@ -5,6 +5,7 @@ use sea_orm::{
 use sea_orm_paradedb::prelude::*;
 use sea_orm_paradedb::search;
 use sea_orm_paradedb::vector;
+use sea_query::ExprTrait;
 
 mod mock_items {
     use sea_orm::entity::prelude::*;
@@ -209,12 +210,19 @@ fn sea_orm_vector_search_unfiltered_ann_and_score_rejection() {
         .filter(mock_items::Column::Description.pdb_match_any("shoes"))
         .pdb_select_score(mock_items::Column::Id, "score")
         .unwrap()
-        .pdb_order_by_distance(mock_items::Column::Embedding, VectorMetric::Cosine, q)
+        .pdb_order_by_distance(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            q,
+            mock_items::Column::Id,
+        )
         .unwrap_err();
     assert_eq!(err, ValidationError::ScoreAndVectorOrderUnsupported);
 
     // Direct column extension distance helper
-    let dist_expr = mock_items::Column::Embedding.cosine_distance(vec![1.0_f32, 0.0]);
+    let dist_expr = mock_items::Column::Embedding
+        .try_cosine_distance(vec![1.0_f32, 0.0])
+        .unwrap();
     let inner = mock_items::Entity::find()
         .select_only()
         .column(mock_items::Column::Id)
@@ -229,6 +237,10 @@ fn sea_orm_vector_search_unfiltered_ann_and_score_rejection() {
     let outer = vector::filter_distance_threshold(inner, "distance", 0.25, true).unwrap();
     let (outer_sql, _) = outer.build(sea_query::PostgresQueryBuilder);
     assert!(outer_sql.contains("<= $"), "outer_sql={outer_sql}");
+    assert!(
+        outer_sql.contains("ORDER BY \"pdb_vector_candidates\".\"distance\" ASC"),
+        "outer_sql={outer_sql}"
+    );
 }
 
 #[cfg(feature = "macros")]
@@ -325,4 +337,139 @@ async fn hybrid_rrf_executes_against_mock_database() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 1);
     assert_eq!(hits[0].description, "Running shoes");
+}
+
+#[test]
+fn window_facets_require_paradedb_predicate_or_pdb_all() {
+    let err = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Id)
+        .pdb_agg_over_as(
+            Agg::terms("category").size(10),
+            AggregateVisibility::Transaction,
+            "category_facets",
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::MissingParadeDbPredicate {
+            context: "pdb.agg / window facets",
+        }
+    );
+
+    let err_combine = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::InStock)
+        .group_by(mock_items::Column::InStock)
+        .pdb_combine_agg_over_as(
+            Agg::value_count("id"),
+            AggregateVisibility::Transaction,
+            "total",
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_combine,
+        ValidationError::MissingParadeDbPredicate {
+            context: "pdb.agg / window facets",
+        }
+    );
+
+    // Succeeds when .pdb_all(key) is present
+    let ok = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Id)
+        .pdb_all(mock_items::Column::Id)
+        .pdb_agg_over_as(
+            Agg::terms("category").size(10),
+            AggregateVisibility::Transaction,
+            "category_facets",
+        )
+        .unwrap();
+    let sql = ok.build(DbBackend::Postgres).sql;
+    assert!(sql.contains("@@@ pdb.all()"), "sql={sql}");
+    assert!(sql.contains("OVER () AS \"category_facets\""), "sql={sql}");
+}
+
+#[test]
+fn sea_orm_field_top_k_keys_and_where_distance_validation() {
+    // pdb_order_by_top_k allows up to 3 columns and rejects 4
+    let ok = mock_items::Entity::find()
+        .filter(mock_items::Column::Category.pdb_term("electronics"))
+        .pdb_order_by_top_k([
+            (mock_items::Column::Rating, sea_orm::Order::Desc),
+            (mock_items::Column::InStock, sea_orm::Order::Desc),
+            (mock_items::Column::Id, sea_orm::Order::Asc),
+        ])
+        .unwrap()
+        .pdb_limit(10)
+        .unwrap();
+    assert!(ok.build(DbBackend::Postgres).sql.contains("ORDER BY"));
+
+    let too_many = mock_items::Entity::find()
+        .filter(mock_items::Column::Category.pdb_term("electronics"))
+        .pdb_order_by_top_k([
+            (mock_items::Column::Rating, sea_orm::Order::Desc),
+            (mock_items::Column::InStock, sea_orm::Order::Desc),
+            (mock_items::Column::Category, sea_orm::Order::Asc),
+            (mock_items::Column::Id, sea_orm::Order::Asc),
+        ])
+        .unwrap_err();
+    assert_eq!(
+        too_many,
+        ValidationError::TooManyTopKOrderKeys { count: 4, max: 3 }
+    );
+
+    // Also caught by pdb_limit / pdb_require_limit even when using SeaORM order_by directly
+    let too_many_direct = mock_items::Entity::find()
+        .filter(mock_items::Column::Category.pdb_term("electronics"))
+        .order_by_desc(mock_items::Column::Rating)
+        .order_by_desc(mock_items::Column::InStock)
+        .order_by_asc(mock_items::Column::Category)
+        .order_by_asc(mock_items::Column::Id)
+        .pdb_limit(10)
+        .unwrap_err();
+    assert_eq!(
+        too_many_direct,
+        ValidationError::TooManyTopKOrderKeys { count: 4, max: 3 }
+    );
+
+    // WHERE distance < threshold is rejected by pdb_order_by_distance and pdb_limit
+    let dist = mock_items::Column::Embedding
+        .try_cosine_distance(vec![0.1_f32, 0.2])
+        .unwrap();
+    let where_dist_err = mock_items::Entity::find()
+        .filter(dist.lt(0.5))
+        .pdb_order_by_distance(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            vec![0.1_f32, 0.2],
+            mock_items::Column::Id,
+        )
+        .unwrap_err();
+    assert_eq!(
+        where_dist_err,
+        ValidationError::WhereVectorDistanceUnsupported
+    );
+
+    // Empty tiebreakers rejected on pdb_order_by_distance_with_tiebreaks
+    let no_tb_err = mock_items::Entity::find()
+        .pdb_order_by_distance_with_tiebreaks(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            vec![0.1_f32, 0.2],
+            std::iter::empty::<mock_items::Column>(),
+        )
+        .unwrap_err();
+    assert!(matches!(no_tb_err, ValidationError::InvalidVectorOrder(_)));
+}
+
+#[test]
+fn sea_orm_join_require_limit_enforces_join_and_predicate() {
+    // Plain find() without JOIN fails
+    let no_join = mock_items::Entity::find()
+        .filter(mock_items::Column::Description.pdb_match_any("shoes"))
+        .limit(10)
+        .pdb_join_require_limit()
+        .unwrap_err();
+    assert!(matches!(no_join, ValidationError::InvalidJoinConfig(_)));
 }
