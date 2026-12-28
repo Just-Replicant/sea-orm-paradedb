@@ -5,6 +5,24 @@ All notable changes to this workspace are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+- **Phase 5 — Facets, Vector ANN, Hybrid RRF & Join Pushdown**:
+  - Typed `pdb.agg` standalone aggregates (`pdb.agg($1::jsonb)`), `pdb.agg(...) OVER ()` window facets, grouped `pdb.combine_agg(pdb.agg(...)) OVER ()`, `AggregateVisibility` consistency validation, and opt-in aggregate pushdown (`.pdb_all(key)`).
+  - Vector distance operators (`<->`, `<=>`, `<#>`), fallible `try_*_distance` helpers, both unfiltered ANN shapes (`UnfilteredAnnShape::NoWhere` and `UnfilteredAnnShape::PdbAll`), outer-query distance threshold wrapper (`vector::filter_distance_threshold`), and `#[paradedb(distance)]` projection.
+  - Hybrid Reciprocal Rank Fusion (`hybrid::rrf()` / `Entity::pdb_rrf()` / `execute_rrf`) combining BM25 and vector Top-K CTEs with `SUM("weight")::float8` score output.
+  - `JoinPushdown` descriptor, `join::require_limit`, `join::score_sum`, and `join::outer_score_sum` supporting both lexical ParadeDB predicates and ParadeDB 0.28.3 vector distance `ORDER BY` on `INNER` / `SEMI` joins.
+  - Phase 5 parity audit (`tests/phase5_parity_audit.rs`), live PG17 Phase 5 tests with `EXPLAIN` pushdown assertions for facets and both unfiltered ANN shapes, and runnable `examples/facets_vector_hybrid.rs` with `ParadeDB Join Scan` assertion.
+
+### Fixed
+- Standalone `pdb.agg` now casts the bound JSON parameter to `jsonb` (`pdb.agg($1::jsonb)` / `pdb.agg($1::jsonb, '<visibility>')`), preventing PostgreSQL `function pdb.agg(text) does not exist` errors.
+- Hybrid RRF now casts `SUM("weight")::float8` so `f64` / `Option<f64>` callers decode scores cleanly without `NUMERIC` vs `FLOAT8` type mismatches.
+- `validate_select_vector_order` now requires explicit `NULLS LAST` (rejecting hand-written `ORDER BY distance ASC` without `NULLS LAST`).
+- `ParadeDbSelectExt::pdb_unfiltered_ann` with `UnfilteredAnnShape::NoWhere` now rejects queries that already contain a `WHERE` clause.
+- `join::require_limit` and `JoinPushdown::validate_select` now accept vector distance `ORDER BY` on `INNER` and `SEMI` joins per ParadeDB 0.28.3 docs while rejecting vector-only outer/cross joins.
+- Live Phase 5 tests and `examples/facets_vector_hybrid.rs` now assert `EXPLAIN` pushdown plans (including both unfiltered ANN shapes, facets, and `ParadeDB Join Scan`) and clean up test tables even on failure.
+
 ## [0.1.0] - Unreleased
 
 ### Added

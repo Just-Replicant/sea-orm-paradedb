@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.0] - Unreleased
+
+### Changed
+- Bumped workspace version to `0.2.0`. `#[paradedb(distance)]` is now actively supported via `ParadeDbSelectExt::pdb_project` and `ParadeDbProjection::distance`.
+
 ## [0.1.0] - Unreleased
 
 ### Added

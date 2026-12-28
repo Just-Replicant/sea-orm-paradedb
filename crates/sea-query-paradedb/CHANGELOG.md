@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0] - Unreleased
+
+### Added
+- Typed `agg` module: `pdb.agg($1::jsonb)` standalone aggregates, `pdb.agg(...) OVER ()` window facets, `pdb.combine_agg`, and `AggregateVisibility` consistency validation.
+- `vector` module: distance operators (`<->`, `<=>`, `<#>`), fallible `try_*_distance` helpers, `UnfilteredAnnShape` (`NoWhere` / `PdbAll`), `filter_distance_threshold`, `select_has_where`, `select_has_vector_order`, and strict `ASC NULLS LAST` `ORDER BY` validation.
+- `hybrid` module: CTE-based Reciprocal Rank Fusion (`RrfQuery` / `RrfBranch`) with `SUM("weight")::float8` score output.
+- `join` module: `JoinPushdown`, `require_limit`, `score_sum`, `score_weighted`, `score_weighted_sum`, and outer-join `COALESCE` score helpers supporting lexical predicates and ParadeDB 0.28.3 vector distance `ORDER BY` on `INNER` / `SEMI` joins.
+- Phase 5 parity audit (`tests/phase5_parity_audit.rs`) achieving full coverage of all ParadeDB 0.28.3 operators (including distance operators) and aggregate functions.
+
+### Fixed
+- Standalone `AggExpr::try_into_expr` now emits `pdb.agg($1::jsonb)` and `pdb.agg($1::jsonb, '<visibility>')` instead of binding untyped `text`.
+- `RrfQuery::build` now emits `SUM("weight")::float8` so `sqlx` / SeaORM callers decoding `f64` do not fail on PostgreSQL `NUMERIC`.
+- `validate_select_vector_order` now requires explicit `NULLS LAST`.
+- `join::require_limit` and `JoinPushdown::validate_select` now accept vector distance `ORDER BY` on `INNER` / `SEMI` joins per ParadeDB 0.28.3 docs and reject vector-only outer/cross joins.
+
 ## [0.1.0] - Unreleased
 
 ### Added
@@ -9,7 +24,7 @@
 - Tokenizer-specific options, `pdb.alias` expression fields, 32-column index validation, and vector scalar-partition checks.
 - `partition_by` column lists, `VectorField::pgvector_col`, synonym table drop DDL, and `pg_search` version-floor helpers.
 
-- Dual parity audit (`tests/phase4_parity_audit.rs`) verifying every 0.1.0 operator, function, and type in vendored `api.json5` and walking the ParadeDB 0.28.3 SQL function and view reference. Distance operators and aggregate functions stay deferred to 0.2.0.
+- Dual parity audit (`tests/phase4_parity_audit.rs`) verifying every 0.1.0 operator, function, and type in vendored `api.json5` and walking the ParadeDB 0.28.3 SQL function and view reference. Distance operators and aggregate functions were subsequently shipped in 0.2.0.
 - Compiling rustdoc examples across `lib`, `expr`, `search`, `proximity`, `range`, and `diagnostics`.
 
 ### Fixed

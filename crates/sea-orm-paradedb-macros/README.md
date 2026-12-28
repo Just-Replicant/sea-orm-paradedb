@@ -7,7 +7,7 @@ Enable the macros through `sea-orm-paradedb` with the `macros` feature. `ParadeD
 ```toml
 [dependencies]
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-sea-orm-paradedb = { version = "0.1", features = ["macros"] }
+sea-orm-paradedb = { version = "0.2", features = ["macros"] }
 ```
 
 ```rust,ignore

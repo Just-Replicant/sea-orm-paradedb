@@ -2,53 +2,75 @@
 
 ParadeDB (`pg_search` 0.28.1+, targeting 0.28.3) integration for SeaORM 2.0.
 
-Re-exports [`sea-query-paradedb`](https://docs.rs/sea-query-paradedb) and adds SeaORM entity/column lexical search traits, checked scoring and snippet `Select` helpers, async diagnostics + `EXPLAIN` pushdown assertions, and concurrent migration helpers.
+Re-exports the SQL AST, tokenizers, index/synonym DDL, lexical search, scoring, snippets, facets/aggregates, vector ANN, hybrid RRF, join pushdown, and diagnostics from [`sea-query-paradedb`](https://docs.rs/sea-query-paradedb), and adds ergonomic SeaORM 2.0 extension traits (`ParadeDbColumnExt`, `ParadeDbEntityExt`, `ParadeDbSelectExt`, `ParadeDbSchemaManagerExt`), async diagnostics, and optional `#[derive(ParadeDbSearchResult)]`.
 
 - **MSRV**: Rust `1.94` (Edition 2024)
 - **PostgreSQL / ParadeDB**: PG 15–19 with `pg_search` `0.28.1+`
 
-## Installation & TLS policy
+## Installation
 
 ```toml
 [dependencies]
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-sea-orm-paradedb = { version = "0.1", features = ["macros"] }
+sea-orm-paradedb = { version = "0.2", features = ["macros"] }
 ```
 
-`sea-orm-paradedb` enables `sea-orm/runtime-tokio` without choosing a TLS implementation. Select `tls-rustls` or `tls-native-tls` on your application's `sea-orm` or `sqlx` dependency so only one TLS stack is compiled.
+Pick the TLS stack on `sea-orm` (`runtime-tokio-rustls` or `runtime-tokio-native-tls`). This crate never pulls a TLS stack into your dependency graph.
 
-## Features
+### Feature flags
 
 | Feature | Default | Purpose |
 | --- | --- | --- |
-| `runtime-tokio` | yes | Enables SeaORM `sqlx-postgres` + Tokio |
+| `runtime-tokio` | yes | Enables SeaORM `sqlx-postgres` + `runtime-tokio` |
 | `runtime` | via default | Alias for `runtime-tokio` |
 | `migration` | yes | `ParadeDbSchemaManagerExt`, concurrent DDL helpers, and version-floor checks |
-| `vector` | no | Optional SeaORM/SeaQuery pgvector type support (`VectorField` DDL works without this feature) |
 | `macros` | no | Re-exports `#[derive(ParadeDbSearchResult)]` from `sea-orm-paradedb-macros` |
+| `vector` | no | Enables pgvector type support (`VectorField` DDL and `pdb.vector` helpers work without it) |
 
-## Examples
+## Lexical search, scoring & snippets
 
-- `examples/build_index_sql.rs` — `CREATE INDEX ... USING paradedb` DDL generation
-- `examples/lexical_search.rs` — operators, modifiers, ranges, proximity, and synonyms
-- `examples/scoring_snippets_diagnostics.rs` — `ParadeDbSelectExt` scoring, snippets, and diagnostics
-- `examples/mock_items_search.rs` — full `mock_items` workflow with `#[derive(ParadeDbSearchResult)]` and `EXPLAIN` pushdown. Requires `--all-features`. Prints SQL unless `PARADEDB_TEST_URL` is set, then runs against that database.
+Use `ParadeDbColumnExt` for ParadeDB operators (`pdb_match_any`, `pdb_match_all`, `pdb_term`, `pdb_phrase`, `pdb_search`, etc.) and `ParadeDbSelectExt` for `pdb_select_score`, `pdb_snippet_as`, `pdb_project`, and Top-K `LIMIT` enforcement (`pdb_limit`, `pdb_all_checked`, `pdb_into_model_checked`, `pdb_one_checked`).
 
-`ParadeDbSearchResult` names both the mapping trait and the derive macro. Enable `macros` and import `sea_orm_paradedb::ParadeDbSearchResult` once.
-
-## Scoring, snippets, and BM25 visibility
-
-`pdb.score` and snippets require a ParadeDB operator on the same table and a top-level `LIMIT`. Highlighting rejects fuzzy queries (including `pdb.parse("shose~2")`). SeaORM's `Select::all` bypasses these checks; fetch scored or highlighted queries with `pdb_all_checked`, `pdb_into_model_checked`, `pdb_one_checked`, or `pdb_checked`.
+Enable the `macros` feature and import `sea_orm_paradedb::ParadeDbSearchResult` once for both the derive macro and the mapping trait (supporting `score`, `explain_score`, `snippet`, `snippets`, `snippet_positions`, and `distance`).
 
 BM25 corpus statistics include every indexed row, including rows hidden by PostgreSQL Row-Level Security (RLS) and dead rows until `VACUUM`.
 
+## Facets & aggregates (`pdb.agg` / `pdb.combine_agg`)
+
+- **Standalone aggregates**: `Select::pdb_agg_as(spec, visibility, alias)` emits `pdb.agg($1::jsonb[, '<visibility>'])` with the JSON spec bound as `jsonb`.
+- **Window facets**: `Select::pdb_agg_over_as(spec, visibility, alias)` inlines an escaped JSON literal inside `pdb.agg('...') OVER ()` for single-pass Top-K + facet queries.
+- **Grouped cross-group facets**: `Select::pdb_combine_agg_over_as(spec, visibility, alias)` emits `pdb.combine_agg(pdb.agg('...')) OVER ()` (rejecting `filter` aggregates in favor of `Agg::value_count`).
+- **Opt-in aggregate pushdown**: Call `.pdb_all(key)` when a query has no other ParadeDB lexical predicate so ParadeDB can push down `pdb.agg` and SQL aggregates. All `pdb.agg` calls in one query must share a single `AggregateVisibility`.
+
+## Vector ANN search & distance thresholds
+
+- **Distance expressions & ordering**: Use `Column::try_cosine_distance` / `try_l2_distance` / `try_inner_product`, `Select::pdb_select_distance`, and `Select::pdb_order_by_distance` (which emits `ASC NULLS LAST` plus indexed tiebreakers and enforces `<= 4` tiebreakers).
+- **Unfiltered ANN**: `Select::pdb_unfiltered_ann` supports both `UnfilteredAnnShape::NoWhere` (rejecting queries that already have a `WHERE` clause) and `UnfilteredAnnShape::PdbAll` (adding `WHERE key @@@ pdb.all()`).
+- **Distance thresholds**: ParadeDB does not push distance predicates in `WHERE`. Take Top-K in the inner query and wrap it with `vector::filter_distance_threshold(inner, "distance", max_distance, inclusive)`.
+- **Strict validation**: `validate_select_vector_order` rejects `DESC`, `NULLS FIRST`, missing `NULLS LAST`, `WHERE` distance predicates, and mixing `pdb.score` with vector distance `ORDER BY`.
+
+## Hybrid Reciprocal Rank Fusion (RRF)
+
+Combine BM25 lexical ranking and vector ANN ranking via `Entity::pdb_rrf()` (or `hybrid::rrf()`) and `hybrid::execute_rrf`:
+
+- Each branch runs as its own Top-K CTE with `RANK() OVER (...)` and numeric weights (`1.0 / (k + "rank")`).
+- The fused CTE emits `SUM("weight")::float8 AS "score"` so Rust callers decode `f64` directly via SeaORM `FromQueryResult`.
+
+## Join pushdown (`ParadeDB Join Scan`)
+
+Use `join::JoinPushdown`, `join::require_limit`, `join::score_sum`, and `join::outer_score_sum` (or `Select::pdb_join_require_limit` / `Select::pdb_join_validate`) to build and validate row-returning Top-K joins:
+
+- Accepts either a ParadeDB lexical search predicate (every scored table must carry its own predicate) or, per ParadeDB 0.28.3 join pushdown docs, a vector distance `ORDER BY` (`ASC NULLS LAST`) on `INNER` or `SEMI` joins.
+- Enforces a top-level `LIMIT` for row-returning joins (aggregate-only joins may omit `LIMIT`).
+
 ## Diagnostics and `EXPLAIN` pushdown
 
-Async helpers live in `sea_orm_paradedb::diagnostics`, including `explain`, `explain_with`, `version_info`, `indexes`, `verify_index`, and `verify_all_indexes`. Use `ExplainPlan::assert_paradedb_pushdown`, `assert_top_k_pushdown`, and `assert_scores_enabled` to assert ParadeDB Custom Scan pushdown in integration tests.
+Async helpers live in `sea_orm_paradedb::diagnostics`, including `explain`, `explain_with`, `version_info`, `indexes`, `verify_index`, and `verify_all_indexes`. Use `ExplainPlan::assert_paradedb_pushdown`, `assert_top_k_pushdown`, `assert_scores_enabled`, and `uses_paradedb_join_scan` to assert ParadeDB Custom Scan pushdown in integration tests.
 
-## Quick start
+## Examples
 
-The workspace README, `examples/mock_items_search.rs`, and `tests/readme_quickstart.rs` show the full `mock_items` search. Enable the `macros` feature and import `sea_orm_paradedb::ParadeDbSearchResult` once for both the derive macro and the mapping trait.
+- `examples/mock_items_search.rs` — End-to-end lexical search, BM25 scoring, snippets, and `#[derive(ParadeDbSearchResult)]`.
+- `examples/facets_vector_hybrid.rs` — End-to-end Phase 5 facets, `combine_agg`, vector ANN + outer distance threshold, hybrid RRF, and `ParadeDB Join Scan` with `EXPLAIN` verification.
 
 ## Migrations
 

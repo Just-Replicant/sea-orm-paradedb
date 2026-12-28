@@ -21,7 +21,7 @@ This workspace publishes three crates:
 ```toml
 [dependencies]
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-sea-orm-paradedb = { version = "0.1", features = ["macros"] }
+sea-orm-paradedb = { version = "0.2", features = ["macros"] }
 ```
 
 ### Feature flags (`sea-orm-paradedb`)
@@ -136,10 +136,14 @@ PARADEDB_TEST_URL=postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test \
 - **Concurrent DDL**: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, and `REINDEX INDEX CONCURRENTLY` cannot run inside a transaction. Set `MigrationTrait::use_transaction()` to `Some(false)` or use the non-transactional helpers in `sea_orm_paradedb::migration`.
 - **EXPLAIN pushdown verification**: Use `sea_orm_paradedb::diagnostics::explain` / `explain_with` and `ExplainPlan::assert_paradedb_pushdown`, `assert_top_k_pushdown`, and `assert_scores_enabled` to verify ParadeDB Custom Scan pushdown and guard against `Seq Scan` fallbacks.
 
-## 0.1.0 scope & roadmap
+## 0.2.0 scope
 
-- **0.1.0**: All 13 ParadeDB tokenizers, token filters, index/synonym DDL, concurrent migrations, lexical search operators (`@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`), query builders, RHS modifiers, proximity, synonyms, BM25 scoring, snippet highlighting, `#[derive(ParadeDbSearchResult)]`, diagnostics, `EXPLAIN` pushdown verification, and dual parity audit (`api.json5` + full ParadeDB SQL function reference).
-- **Phase 5 (implemented, pending live `pg_search` 0.28.1+ CI verification before 0.2.0 release)**: Typed `pdb.agg` / `pdb.combine_agg` window facets, opt-in aggregate pushdown (`.pdb_all(key)`), vector distance operators (`<->`, `<=>`, `<#>`), both unfiltered ANN shapes, outer-query distance thresholds with `ORDER BY distance`, `#[paradedb(distance)]` projection, hybrid Reciprocal Rank Fusion (RRF), and `ParadeDB Join Scan` helpers.
+- **0.1.0 foundation**: All 13 ParadeDB tokenizers, token filters, index/synonym DDL, concurrent migrations, lexical search operators (`@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`), query builders, RHS modifiers, proximity, synonyms, BM25 scoring, snippet highlighting, `#[derive(ParadeDbSearchResult)]`, diagnostics, `EXPLAIN` pushdown verification, and dual parity audit (`api.json5` + full ParadeDB SQL function reference).
+- **0.2.0 additions (Phase 5)**:
+  - **Facets & Aggregates**: Typed `pdb.agg($1::jsonb)` standalone aggregates, `pdb.agg(...) OVER ()` window facets, grouped `pdb.combine_agg(pdb.agg(...)) OVER ()`, `AggregateVisibility` enforcement, and opt-in aggregate pushdown (`.pdb_all(key)`).
+  - **Vector ANN Search**: Vector distance operators (`<->`, `<=>`, `<#>`), strict `ASC NULLS LAST` `ORDER BY` validation, both unfiltered ANN shapes (`UnfilteredAnnShape::NoWhere` rejecting existing `WHERE` clauses and `UnfilteredAnnShape::PdbAll`), outer-query distance thresholds (`vector::filter_distance_threshold`), and `#[paradedb(distance)]` projection.
+  - **Hybrid Search (RRF)**: CTE-based Reciprocal Rank Fusion (`hybrid::rrf()` / `Entity::pdb_rrf()` / `execute_rrf`) combining BM25 and vector branches with `SUM("weight")::float8` score decoding.
+  - **Join Pushdown**: `JoinPushdown`, `join::require_limit`, `join::score_sum`, and `join::outer_score_sum` supporting lexical predicates and ParadeDB 0.28.3 vector distance `ORDER BY` on `INNER` / `SEMI` joins. See `examples/facets_vector_hybrid.rs`.
 
 ## Testing & Verification
 
@@ -184,9 +188,9 @@ PARADEDB_TEST_URL=postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test \
 
 Set `PARADEDB_REQUIRE_FLOOR=1` to fail when `pg_search` is below `0.28.1`. CI does this. Local instances below the floor skip `pdb.*` diagnostics and the `pdb.more_like_this` document query.
 
-## First crates.io publish
+## Publishing to crates.io
 
-Publish 0.1.0 manually, in this order:
+Publish 0.2.0 in this order:
 
 1. `cargo publish --locked -p sea-query-paradedb`
 2. `cargo publish --locked -p sea-orm-paradedb-macros`

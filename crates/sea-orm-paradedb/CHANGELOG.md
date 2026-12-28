@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0] - Unreleased
+
+### Added
+- `ParadeDbSelectExt` Phase 5 helpers: `pdb_agg_as`, `pdb_agg_over_as`, `pdb_combine_agg_over_as`, `pdb_select_distance`, `pdb_order_by_distance`, `pdb_order_by_distance_with_tiebreaks`, `pdb_order_by_top_k`, `pdb_unfiltered_ann`, `pdb_join_require_limit`, and `pdb_join_validate`.
+- `ParadeDbColumnExt` fallible and infallible vector distance helpers (`try_cosine_distance`, `try_l2_distance`, `try_inner_product`, etc.).
+- `ParadeDbEntityExt::pdb_rrf` and `hybrid::execute_rrf` for SeaORM hybrid Reciprocal Rank Fusion execution.
+- `#[paradedb(distance)]` projection via `ParadeDbSelectExt::pdb_project` and `ParadeDbProjection::distance`.
+- Runnable `examples/facets_vector_hybrid.rs` and live PG17 Phase 5 tests covering facets, both unfiltered ANN shapes, outer distance thresholds, hybrid RRF, and `ParadeDB Join Scan`.
+
+### Fixed
+- `pdb_agg_as` now binds JSON specs as `jsonb` (`pdb.agg($1::jsonb)`) via `sea-query-paradedb`.
+- `execute_rrf` / `Entity::pdb_rrf` now emit `SUM("weight")::float8` so `FromQueryResult` structs with `f64` scores decode cleanly.
+- `pdb_unfiltered_ann(UnfilteredAnnShape::NoWhere)` now rejects queries that already have a `WHERE` clause.
+- `examples/facets_vector_hybrid.rs` now asserts `ParadeDB Join Scan` in live `EXPLAIN` output, and live Phase 5 tests now assert `EXPLAIN` pushdown for standalone/window facets and both unfiltered ANN shapes with reliable table cleanup.
+
 ## [0.1.0] - Unreleased
 
 ### Added
