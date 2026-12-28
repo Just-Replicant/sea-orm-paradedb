@@ -1100,13 +1100,13 @@ impl AggExpr {
         self
     }
 
-    /// Renders a standalone `pdb.agg($1[, '<visibility>']) [FILTER (WHERE ...)]` expression,
-    /// binding the JSON specification as a query parameter.
+    /// Renders a standalone `pdb.agg($1::jsonb[, '<visibility>']) [FILTER (WHERE ...)]` expression,
+    /// binding the JSON specification as a query parameter cast to `jsonb`.
     pub fn try_into_expr(self) -> Result<Expr, ValidationError> {
         let json_str = self.spec.to_json_string()?;
         let call = match self.visibility {
-            AggregateVisibility::Transaction => format!("{FN_AGG}($1)"),
-            vis => format!("{FN_AGG}($1, '{}')", vis.as_str()),
+            AggregateVisibility::Transaction => format!("{FN_AGG}($1::jsonb)"),
+            vis => format!("{FN_AGG}($1::jsonb, '{}')", vis.as_str()),
         };
         match self.filter {
             Some(cond) => Ok(Expr::cust_with_exprs(
@@ -1117,7 +1117,7 @@ impl AggExpr {
         }
     }
 
-    /// Renders a standalone `pdb.agg($1[, '<visibility>'])` expression.
+    /// Renders a standalone `pdb.agg($1::jsonb[, '<visibility>'])` expression.
     ///
     /// # Panics
     ///
@@ -1235,7 +1235,7 @@ impl CombineAggExpr {
 /// Starts a `pdb.agg(spec, visibility)` expression builder.
 ///
 /// Call `.over()` for a window facet (inlines escaped JSON literal) or convert directly
-/// into an [`Expr`] (binds JSON as `$1`) for a standalone aggregate query.
+/// into an [`Expr`] (binds JSON as `$1::jsonb`) for a standalone aggregate query.
 #[must_use]
 pub fn agg(spec: impl Into<Agg>, visibility: AggregateVisibility) -> AggExpr {
     AggExpr {

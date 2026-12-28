@@ -148,14 +148,33 @@ fn agg_all_typed_builders_render_valid_json() {
 
 #[test]
 fn agg_window_inlines_escaped_json_and_standalone_binds_param() {
-    // Standalone pdb.agg binds JSON as $1
+    // Standalone pdb.agg binds JSON as $1::jsonb (both default Transaction and explicit Raw)
+    let standalone_tx = agg::agg(
+        Agg::terms("category").size(5),
+        AggregateVisibility::Transaction,
+    )
+    .into_expr();
+    let (tx_sql, tx_values) = Query::select()
+        .expr_as(standalone_tx, Alias::new("facets"))
+        .from(Alias::new("mock_items"))
+        .and_where(Expr::col(Alias::new("category")).pdb_term("electronics"))
+        .build(PostgresQueryBuilder);
+    assert!(
+        tx_sql.contains(&format!("{FN_AGG}($1::jsonb)")),
+        "sql={tx_sql}"
+    );
+    assert_eq!(tx_values.0.len(), 2);
+
     let standalone = agg::agg(Agg::filter_all(), AggregateVisibility::Raw).into_expr();
     let (sql, values) = Query::select()
         .expr_as(standalone, Alias::new("total"))
         .from(Alias::new("mock_items"))
         .and_where(Expr::col(Alias::new("category")).pdb_term("electronics"))
         .build(PostgresQueryBuilder);
-    assert!(sql.contains(&format!("{FN_AGG}($1, 'raw')")), "sql={sql}");
+    assert!(
+        sql.contains(&format!("{FN_AGG}($1::jsonb, 'raw')")),
+        "sql={sql}"
+    );
     assert_eq!(values.0.len(), 2);
 
     // Window pdb.agg(...) OVER () inlines JSON and escapes single quotes
