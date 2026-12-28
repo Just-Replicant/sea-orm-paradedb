@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
+use sea_query_paradedb::agg::{self, Agg, AggregateVisibility, FN_AGG, FN_COMBINE_AGG};
 use sea_query_paradedb::diagnostics::{
     self, FN_BACKGROUND_LAYER_SIZES, FN_COMBINED_LAYER_SIZES, FN_FIND_CTID, FN_INDEX_CREATED_AT,
     FN_INDEX_CREATED_BY, FN_INDEX_FIELDS, FN_INDEX_INFO, FN_INDEX_SEGMENTS, FN_INDEXES,
@@ -46,6 +47,7 @@ use sea_query_paradedb::tokenizer::{
     PDB_TYPE_TOKENIZER_UNICODE_WORDS, PDB_TYPE_TOKENIZER_WHITESPACE, RegexPatternOptions,
     SimpleOptions, SourceCodeOptions, Tokenizer, UnicodeWordsOptions, WhitespaceOptions,
 };
+use sea_query_paradedb::vector::{OP_COSINE_DISTANCE, OP_INNER_PRODUCT, OP_L2_DISTANCE};
 
 #[derive(serde::Deserialize)]
 struct ApiManifest {
@@ -163,7 +165,7 @@ const SQL_FUNCTION_REFERENCE_010: &[&str] = &[
     "pdb.index_layer_info",
 ];
 
-const SQL_FUNCTION_REFERENCE_020: &[&str] = &["pdb.agg", "pdb.combine_agg"];
+const SQL_FUNCTION_REFERENCE_PHASE5: &[&str] = &["pdb.agg", "pdb.combine_agg"];
 
 #[test]
 fn root_and_crate_api_json5_are_identical() {
@@ -188,26 +190,23 @@ fn api_json5_full_reconciliation() {
         ("OP_PROXIMITY", OP_PROXIMITY),
         ("OP_PROXIMITY_ORD", OP_PROXIMITY_ORD),
         ("OP_TERM", OP_TERM),
+        ("OP_L2_DISTANCE", OP_L2_DISTANCE),
+        ("OP_COSINE_DISTANCE", OP_COSINE_DISTANCE),
+        ("OP_INNER_PRODUCT", OP_INNER_PRODUCT),
     ]);
-    let deferred_020_ops: BTreeSet<&str> =
-        BTreeSet::from(["OP_L2_DISTANCE", "OP_COSINE_DISTANCE", "OP_INNER_PRODUCT"]);
 
     for (key, spec_val) in &manifest.operators {
-        if let Some(const_val) = implemented_ops.get(key.as_str()) {
-            assert_eq!(
-                *const_val,
-                spec_val.as_str(),
-                "operator constant mismatch for {key}"
-            );
-        } else {
-            assert!(
-                deferred_020_ops.contains(key.as_str()),
-                "untracked operator {key} = {spec_val:?} in api.json5"
-            );
-        }
+        let const_val = implemented_ops
+            .get(key.as_str())
+            .unwrap_or_else(|| panic!("untracked operator {key} = {spec_val:?} in api.json5"));
+        assert_eq!(
+            *const_val,
+            spec_val.as_str(),
+            "operator constant mismatch for {key}"
+        );
     }
     assert_eq!(
-        implemented_ops.len() + deferred_020_ops.len(),
+        implemented_ops.len(),
         manifest.operators.len(),
         "stale operator entry in parity audit"
     );
@@ -240,25 +239,22 @@ fn api_json5_full_reconciliation() {
         ("FN_VECTOR_INFO", FN_VECTOR_INFO),
         ("FN_VECTOR_CONFIG", FN_VECTOR_CONFIG),
         ("FN_VECTOR_ESTIMATOR_INFO", FN_VECTOR_ESTIMATOR_INFO),
+        ("FN_AGG", FN_AGG),
+        ("FN_COMBINE_AGG", FN_COMBINE_AGG),
     ]);
-    let deferred_020_fns: BTreeSet<&str> = BTreeSet::from(["FN_AGG", "FN_COMBINE_AGG"]);
 
     for (key, spec_val) in &manifest.functions {
-        if let Some(const_val) = implemented_fns.get(key.as_str()) {
-            assert_eq!(
-                *const_val,
-                spec_val.as_str(),
-                "function constant mismatch for {key}"
-            );
-        } else {
-            assert!(
-                deferred_020_fns.contains(key.as_str()),
-                "untracked function {key} = {spec_val:?} in api.json5"
-            );
-        }
+        let const_val = implemented_fns
+            .get(key.as_str())
+            .unwrap_or_else(|| panic!("untracked function {key} = {spec_val:?} in api.json5"));
+        assert_eq!(
+            *const_val,
+            spec_val.as_str(),
+            "function constant mismatch for {key}"
+        );
     }
     assert_eq!(
-        implemented_fns.len() + deferred_020_fns.len(),
+        implemented_fns.len(),
         manifest.functions.len(),
         "stale function entry in parity audit"
     );
@@ -633,6 +629,26 @@ fn full_sql_function_reference_walk_renders_every_010_symbol() {
             VIEW_INDEX_LAYER_INFO,
             diagnostics::index_layer_info_query().sql,
         ),
+        (
+            FN_AGG,
+            render_select_expr(
+                agg::try_agg(Agg::value_count("id"), AggregateVisibility::Transaction)
+                    .unwrap()
+                    .try_over()
+                    .unwrap(),
+            ),
+        ),
+        (
+            FN_COMBINE_AGG,
+            render_select_expr(
+                agg::combine_agg(
+                    agg::try_agg(Agg::value_count("id"), AggregateVisibility::Transaction).unwrap(),
+                )
+                .unwrap()
+                .try_over()
+                .unwrap(),
+            ),
+        ),
     ];
 
     let mut seen = BTreeSet::new();
@@ -644,17 +660,15 @@ fn full_sql_function_reference_walk_renders_every_010_symbol() {
         );
     }
 
-    let expected: BTreeSet<&str> = SQL_FUNCTION_REFERENCE_010.iter().copied().collect();
+    let expected: BTreeSet<&str> = SQL_FUNCTION_REFERENCE_010
+        .iter()
+        .chain(SQL_FUNCTION_REFERENCE_PHASE5.iter())
+        .copied()
+        .collect();
     assert_eq!(
         seen, expected,
-        "parity walk drifted from the vendored 0.1.0 SQL Function Reference list"
+        "parity walk drifted from the vendored SQL Function Reference list"
     );
-    for deferred in SQL_FUNCTION_REFERENCE_020 {
-        assert!(
-            !seen.contains(deferred),
-            "{deferred} belongs to 0.2.0 and must stay off the 0.1.0 walk"
-        );
-    }
 
     let doc_sql = render_where(
         id_col()
@@ -819,6 +833,7 @@ fn crate_test_corpus() -> String {
         include_str!("phase1_snapshots.rs"),
         include_str!("phase2_snapshots.rs"),
         include_str!("phase3_snapshots.rs"),
+        include_str!("phase5_snapshots.rs"),
         include_str!("readme_quickstart.rs"),
         include_str!("../examples/create_index.rs"),
     ]
@@ -840,25 +855,17 @@ fn every_010_symbol_has_snapshot_or_example_coverage() {
     let manifest: ApiManifest =
         json5::from_str(include_str!("../api.json5")).expect("valid api.json5");
 
-    let deferred_ops = ["<->", "<=>", "<#>"];
     for operator in manifest.operators.values() {
-        if deferred_ops.contains(&operator.as_str()) {
-            continue;
-        }
         assert!(
             operator_appears(&corpus, operator),
-            "0.1.0 operator {operator} has no snapshot or example coverage"
+            "operator {operator} has no snapshot or example coverage"
         );
     }
 
-    let deferred_fns = ["pdb.agg", "pdb.combine_agg"];
     for function in manifest.functions.values() {
-        if deferred_fns.contains(&function.as_str()) {
-            continue;
-        }
         assert!(
             sql_has_symbol(&corpus, function),
-            "0.1.0 function {function} has no snapshot or example coverage"
+            "function {function} has no snapshot or example coverage"
         );
     }
     for function in SQL_FUNCTION_REFERENCE_010 {

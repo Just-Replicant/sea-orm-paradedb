@@ -202,7 +202,8 @@ fn combine_agg_renders_grouped_facet_and_rejects_filter_agg() {
         .build(PostgresQueryBuilder);
 
     assert!(
-        sql.contains(&format!("{FN_COMBINE_AGG}({FN_AGG}(")),
+        sql.contains(&format!("{FN_COMBINE_AGG}({FN_AGG}("))
+            && sql.contains("pdb.combine_agg(pdb.agg("),
         "sql={sql}"
     );
     assert!(sql.contains("value_count"), "sql={sql}");
@@ -385,13 +386,17 @@ fn vector_unfiltered_ann_both_shapes_and_outer_threshold() {
     );
     assert!(sql_b.contains("ASC NULLS LAST"), "sql_b={sql_b}");
 
-    // Outer-query distance threshold
+    // Outer-query distance threshold must filter AND re-apply ORDER BY distance ASC
     let outer = vector::filter_distance_threshold(shape_b, "distance", 0.35, false).unwrap();
     let (outer_sql, _) = outer.build(PostgresQueryBuilder);
     assert!(outer_sql.contains("FROM (SELECT"), "outer_sql={outer_sql}");
     assert!(
         outer_sql.contains("\"pdb_vector_candidates\".\"distance\" <"),
         "outer_sql={outer_sql}"
+    );
+    assert!(
+        outer_sql.contains("ORDER BY \"pdb_vector_candidates\".\"distance\" ASC"),
+        "outer query must re-apply ORDER BY distance ASC: {outer_sql}"
     );
 
     // Non-finite threshold rejected
@@ -519,7 +524,14 @@ fn hybrid_rrf_cte_builds_expected_sql_and_validates() {
         sql.contains("@@@ pdb.all()"),
         "vector branch auto-adds pdb.all(): {sql}"
     );
-    assert!(sql.contains("1 / (60 + \"rank\")"), "sql={sql}");
+    assert!(
+        sql.contains("1.0 / (60 + \"rank\")"),
+        "RRF weight 1.0 must emit numeric literal 1.0, not integer 1: {sql}"
+    );
+    assert!(
+        !sql.contains(" 1 / (60 + \"rank\")") && !sql.contains("SELECT \"id\", 1 /"),
+        "RRF must never emit integer division 1 / (k + rank): {sql}"
+    );
     assert!(sql.contains("0.7 / (60 + \"rank\")"), "sql={sql}");
     assert!(sql.contains("UNION ALL"), "sql={sql}");
     assert!(sql.contains("SUM(\"weight\") AS \"score\""), "sql={sql}");
@@ -575,6 +587,16 @@ fn join_pushdown_helpers_and_validations() {
                 .equals((Alias::new("brands"), Alias::new("id"))),
         );
 
+    // Missing ParadeDB predicate is rejected before LIMIT
+    assert_eq!(
+        join::require_limit(&select),
+        Err(ValidationError::MissingParadeDbPredicate {
+            context: "ParadeDB join pushdown",
+        })
+    );
+    select.and_where(
+        Expr::col((Alias::new("items"), Alias::new("description"))).pdb_match_any("shoes"),
+    );
     assert_eq!(
         join::require_limit(&select),
         Err(ValidationError::MissingJoinLimit)
@@ -618,6 +640,7 @@ fn join_pushdown_helpers_and_validations() {
     let bad_vec_jp = JoinPushdown::new()
         .table("items")
         .table("brands")
+        .join_key("items", "brand_id", "brands", "id")
         .vector_order(JoinVectorOrder {
             table: "items".into(),
             column: "embedding".into(),
@@ -633,10 +656,139 @@ fn join_pushdown_helpers_and_validations() {
         })
     );
 
-    // Aggregate join allowed without LIMIT
+    // Aggregate join allowed without LIMIT (still requires join keys)
     let agg_jp = JoinPushdown::new()
         .table("items")
         .table("brands")
+        .join_key("items", "brand_id", "brands", "id")
         .aggregate_only(true);
     assert!(agg_jp.validate().is_ok());
+
+    // JoinPushdown::validate_select rejects queries without a real JOIN
+    let mut no_join = Query::select();
+    no_join
+        .column(Alias::new("id"))
+        .from(Alias::new("items"))
+        .and_where(Expr::col(Alias::new("description")).pdb_match_any("shoes"))
+        .limit(10);
+    assert!(matches!(
+        valid_jp.validate_select(&no_join),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+
+    // JoinPushdown::validate_select rejects missing ParadeDB predicate
+    let mut no_pred_join = Query::select();
+    no_pred_join
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .inner_join(
+            Alias::new("brands"),
+            Expr::col((Alias::new("items"), Alias::new("brand_id")))
+                .equals((Alias::new("brands"), Alias::new("id"))),
+        )
+        .limit(10);
+    assert_eq!(
+        valid_jp.validate_select(&no_pred_join),
+        Err(ValidationError::MissingParadeDbPredicate {
+            context: "ParadeDB join pushdown",
+        })
+    );
+
+    // JoinPushdown without join_key is rejected
+    let no_keys_jp = JoinPushdown::new().table("items").table("brands").limit(10);
+    assert!(matches!(
+        no_keys_jp.validate(),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+}
+
+#[test]
+fn where_vector_distance_and_empty_tiebreakers_are_rejected() {
+    let dist = Expr::col(Alias::new("embedding"))
+        .try_cosine_distance(vec![1.0_f32, 2.0])
+        .unwrap();
+    let mut bad_where = Query::select();
+    bad_where
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"))
+        .and_where(dist.clone().lt(0.5))
+        .order_by_expr_with_nulls(dist.clone(), Order::Asc, NullOrdering::Last)
+        .limit(10);
+
+    assert!(vector::select_has_where_vector_distance(&bad_where));
+    assert_eq!(
+        vector::validate_no_where_vector_distance(&bad_where),
+        Err(ValidationError::WhereVectorDistanceUnsupported)
+    );
+    assert_eq!(
+        validate_select_vector_order(&bad_where),
+        Err(ValidationError::WhereVectorDistanceUnsupported)
+    );
+    assert_eq!(
+        validate_select_limit(&bad_where),
+        Err(ValidationError::WhereVectorDistanceUnsupported)
+    );
+
+    // Empty tiebreakers rejected on vector::order_by_distance
+    let mut no_tb = Query::select();
+    no_tb
+        .column(Alias::new("id"))
+        .from(Alias::new("mock_items"));
+    assert!(matches!(
+        vector::order_by_distance(&mut no_tb, dist, std::iter::empty::<Alias>()),
+        Err(ValidationError::InvalidVectorOrder(_))
+    ));
+}
+
+#[test]
+fn try_distance_helpers_and_pgvector_wrappers() {
+    let pgv = Expr::col(Alias::new("embedding"))
+        .try_cosine_distance(vector::PgVector(vec![0.1_f32, 0.2]))
+        .unwrap();
+    let pdbv = Expr::col(Alias::new("embedding"))
+        .try_l2_distance(vector::ParadeDbVector(vec![0.1_f32, 0.2]))
+        .unwrap();
+    let (sql, _) = Query::select()
+        .expr_as(pgv, Alias::new("pgv"))
+        .expr_as(pdbv, Alias::new("pdbv"))
+        .from(Alias::new("mock_items"))
+        .build(PostgresQueryBuilder);
+    assert!(
+        sql.contains("::vector"),
+        "PgVector must cast to ::vector: {sql}"
+    );
+    assert!(
+        sql.contains("::pdb.vector"),
+        "ParadeDbVector must cast to ::pdb.vector: {sql}"
+    );
+
+    // Fallible try_* rejects empty, NaN, +Inf, -Inf
+    assert!(matches!(
+        Expr::col(Alias::new("e")).try_cosine_distance(Vec::<f32>::new()),
+        Err(ValidationError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        Expr::col(Alias::new("e")).try_cosine_distance(vec![f32::NAN]),
+        Err(ValidationError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        Expr::col(Alias::new("e")).try_l2_distance(vec![f32::INFINITY]),
+        Err(ValidationError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        Expr::col(Alias::new("e")).try_inner_product(vec![f32::NEG_INFINITY]),
+        Err(ValidationError::InvalidVector(_))
+    ));
+}
+
+#[test]
+#[should_panic(expected = "invalid ParadeDB vector")]
+fn cosine_distance_panics_on_nan() {
+    let _ = Expr::col(Alias::new("e")).cosine_distance(vec![f32::NAN]);
+}
+
+#[test]
+#[should_panic(expected = "invalid ParadeDB vector")]
+fn cosine_distance_panics_on_empty() {
+    let _ = Expr::col(Alias::new("e")).cosine_distance(Vec::<f32>::new());
 }
