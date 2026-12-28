@@ -473,3 +473,25 @@ fn sea_orm_join_require_limit_enforces_join_and_predicate() {
         .unwrap_err();
     assert!(matches!(no_join, ValidationError::InvalidJoinConfig(_)));
 }
+
+#[test]
+fn unfiltered_ann_shape_a_rejects_existing_where_clause() {
+    let q = vec![0.1_f32, 0.2, 0.3];
+    let err = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Id)
+        .filter(mock_items::Column::InStock.eq(true))
+        .pdb_unfiltered_ann(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            q,
+            mock_items::Column::Id,
+            UnfilteredAnnShape::NoWhere,
+            10,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ValidationError::InvalidVectorOrder(_)),
+        "expected InvalidVectorOrder when WHERE already exists on Shape A, got {err:?}"
+    );
+}

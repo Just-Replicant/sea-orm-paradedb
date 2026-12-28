@@ -455,6 +455,64 @@ pub fn select_has_vector_distance(select: &SelectStatement) -> bool {
     sql_has_vector_distance(&sql)
 }
 
+/// Returns `true` if the rendered SQL contains a top-level `WHERE` clause.
+#[must_use]
+pub fn select_has_where(select: &SelectStatement) -> bool {
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    sql_has_where(&sql)
+}
+
+/// Returns `true` if `sql` contains a top-level `WHERE` clause outside quotes and parentheses.
+#[must_use]
+pub(crate) fn sql_has_where(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_single {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let prev_ok =
+                    i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                if prev_ok && starts_with_keyword_ci(&sql[i..], "WHERE") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns `true` if the rendered SQL's top-level `ORDER BY` contains a vector distance
 /// operator (`<->`, `<=>`, or `<#>`).
 #[must_use]

@@ -676,6 +676,13 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         if limit == 0 {
             return Err(ValidationError::MissingVectorLimit);
         }
+        if shape == UnfilteredAnnShape::NoWhere
+            && vector::select_has_where(QuerySelect::query(&mut self))
+        {
+            return Err(ValidationError::InvalidVectorOrder(
+                "UnfilteredAnnShape::NoWhere requires a query with no existing WHERE clause".into(),
+            ));
+        }
         if shape == UnfilteredAnnShape::PdbAll {
             self = self.pdb_all(key);
         }
