@@ -135,7 +135,8 @@ pub mod prelude {
     };
     pub use crate::vector::{
         IntoPdbVector, MAX_FIELD_TOP_K_KEYS, MAX_VECTOR_TIEBREAKERS, OP_COSINE_DISTANCE,
-        OP_INNER_PRODUCT, OP_L2_DISTANCE, UnfilteredAnnShape, VectorRhs,
+        OP_INNER_PRODUCT, OP_L2_DISTANCE, ParadeDbVector, PgVector, UnfilteredAnnShape, VectorRhs,
+        expr_rhs, pgvector_rhs,
     };
     pub use crate::version::{
         MIN_PG_SEARCH_VERSION, TARGET_PG_SEARCH_VERSION, ensure_pg_search_version,

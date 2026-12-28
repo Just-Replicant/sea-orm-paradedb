@@ -45,18 +45,19 @@ use sea_orm::{
 };
 use sea_query::{Expr, NullOrdering, Order};
 
-use crate::agg::{Agg, AggregateVisibility, validate_select_agg_visibility};
+use crate::agg::{Agg, AggregateVisibility, validate_select_for_agg};
 use crate::column_ext::ParadeDbColumnExt;
 use crate::error::{ParadeDbError, ValidationError};
 use crate::indexing::VectorMetric;
-use crate::join;
+use crate::join::{self, JoinPushdown};
 use crate::search::{
     self, SnippetOptions, SnippetPositionsOptions, SnippetsOptions, validate_result_alias,
     validate_select_for_score, validate_select_for_snippet, validate_select_limit,
 };
 use crate::search_result::{ParadeDbProjection, ParadeDbSearchResult};
 use crate::vector::{
-    self, IntoPdbVector, MAX_VECTOR_TIEBREAKERS, UnfilteredAnnShape, validate_no_score_and_vector,
+    self, IntoPdbVector, MAX_VECTOR_TIEBREAKERS, UnfilteredAnnShape, validate_field_top_k_keys,
+    validate_no_score_and_vector, validate_no_where_vector_distance,
 };
 
 /// A SeaORM [`Select`] whose ParadeDB scoring, snippet, and `LIMIT` rules have already
@@ -222,12 +223,13 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         opts: SnippetPositionsOptions,
     ) -> Result<Self, ValidationError>;
 
-    /// Adds score, snippet, and related projections declared by [`ParadeDbSearchResult`].
+    /// Adds score, snippet, distance, and related projections declared by [`ParadeDbSearchResult`].
     ///
     /// Score and explain-score columns use `key`. Snippet columns use `text_col`.
     /// Snippet positions are selected as `to_jsonb(...)` so they decode as JSON.
-    /// A result type that marks `#[paradedb(distance)]` is rejected until vector
-    /// search ships in 0.2.0.
+    /// A result type that marks `#[paradedb(distance)]` projects the expression supplied via
+    /// [`ParadeDbProjection::distance`] (and rejects combining distance with `score` or
+    /// `explain_score`).
     fn pdb_project<R: ParadeDbSearchResult>(
         self,
         key: E::Column,
@@ -235,8 +237,11 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         projection: ParadeDbProjection,
     ) -> Result<Self, ValidationError>;
 
-    /// Adds a standalone `pdb.agg($1[, visibility]) AS "alias"` projection and validates
-    /// that every `pdb.agg` in the query shares the same visibility mode.
+    /// Adds a standalone `pdb.agg($1[, visibility]) AS "alias"` projection.
+    ///
+    /// Requires a ParadeDB search predicate or `.pdb_all(key)` on the query
+    /// ([`ValidationError::MissingParadeDbPredicate`]) and validates that every `pdb.agg`
+    /// in the query shares the same visibility mode.
     fn pdb_agg_as(
         self,
         spec: impl Into<Agg>,
@@ -244,8 +249,11 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         alias: &str,
     ) -> Result<Self, ValidationError>;
 
-    /// Adds a window facet `pdb.agg('...', ...) OVER () AS "alias"` projection and validates
-    /// that every `pdb.agg` in the query shares the same visibility mode.
+    /// Adds a window facet `pdb.agg('...', ...) OVER () AS "alias"` projection.
+    ///
+    /// Requires a ParadeDB search predicate or `.pdb_all(key)` on the query
+    /// ([`ValidationError::MissingParadeDbPredicate`]) and validates that every `pdb.agg`
+    /// in the query shares the same visibility mode.
     fn pdb_agg_over_as(
         self,
         spec: impl Into<Agg>,
@@ -255,8 +263,10 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
 
     /// Adds a grouped cross-group facet `pdb.combine_agg(pdb.agg(...)) OVER () AS "alias"`.
     ///
-    /// Rejects `filter` JSON aggregates ([`ValidationError::CombineAggRejectsFilter`]) and
-    /// mixed visibility modes ([`ValidationError::MixedAggregateVisibility`]).
+    /// Requires a ParadeDB search predicate or `.pdb_all(key)` on the query
+    /// ([`ValidationError::MissingParadeDbPredicate`]), rejects `filter` JSON aggregates
+    /// ([`ValidationError::CombineAggRejectsFilter`]), and rejects mixed visibility modes
+    /// ([`ValidationError::MixedAggregateVisibility`]).
     fn pdb_combine_agg_over_as(
         self,
         spec: impl Into<Agg>,
@@ -275,19 +285,24 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         alias: &str,
     ) -> Result<Self, ValidationError>;
 
-    /// Emits `ORDER BY ("table"."col" <op> rhs) ASC NULLS LAST`.
+    /// Emits `ORDER BY ("table"."col" <op> rhs) ASC NULLS LAST, "table"."tiebreak" ASC`.
     ///
-    /// Rejects mixing with `pdb.score(...)` ([`ValidationError::ScoreAndVectorOrderUnsupported`]).
+    /// Requires an indexed tiebreaker column (such as the table's primary key `id`), matching
+    /// score Top-K ordering. Rejects mixing with `pdb.score(...)`
+    /// ([`ValidationError::ScoreAndVectorOrderUnsupported`]) and `WHERE` distance predicates
+    /// ([`ValidationError::WhereVectorDistanceUnsupported`]).
     fn pdb_order_by_distance(
         self,
         col: E::Column,
         metric: VectorMetric,
         rhs: impl IntoPdbVector,
+        tiebreak: E::Column,
     ) -> Result<Self, ValidationError>;
 
     /// Emits `ORDER BY ("table"."col" <op> rhs) ASC NULLS LAST, <tiebreaks ASC...>`.
     ///
-    /// Enforces ParadeDB's maximum of 4 tiebreakers and rejects score+vector combinations.
+    /// Requires between 1 and 4 indexed tiebreaker columns, rejects score+vector combinations,
+    /// and rejects `WHERE` distance predicates.
     fn pdb_order_by_distance_with_tiebreaks<I>(
         self,
         col: E::Column,
@@ -297,6 +312,12 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
     ) -> Result<Self, ValidationError>
     where
         I: IntoIterator<Item = E::Column>;
+
+    /// Appends field Top-K `ORDER BY` columns and enforces ParadeDB's maximum of
+    /// [`crate::vector::MAX_FIELD_TOP_K_KEYS`] (3) columns via [`validate_field_top_k_keys`].
+    fn pdb_order_by_top_k<I>(self, cols: I) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = (E::Column, Order)>;
 
     /// Configures an unfiltered nearest-neighbor (ANN) query in either
     /// [`UnfilteredAnnShape::NoWhere`] or [`UnfilteredAnnShape::PdbAll`] shape.
@@ -310,8 +331,13 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         limit: u64,
     ) -> Result<Self, ValidationError>;
 
-    /// Validates that a row-returning ParadeDB join query has a top-level `LIMIT`.
+    /// Validates a row-returning ParadeDB join query: requires a `JOIN` clause, a ParadeDB
+    /// search predicate (each scored table must carry its own ParadeDB predicate), and a
+    /// top-level `LIMIT`, and rejects score+vector or `WHERE` distance predicates.
     fn pdb_join_require_limit(self) -> Result<Self, ValidationError>;
+
+    /// Validates this SeaORM `Select` against a [`JoinPushdown`] descriptor.
+    fn pdb_join_validate(self, pushdown: &JoinPushdown) -> Result<Self, ValidationError>;
 
     /// Sets a top-level `LIMIT` and then runs [`Self::pdb_require_limit`].
     fn pdb_limit(self, n: u64) -> Result<Self, ValidationError>;
@@ -533,9 +559,10 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         alias: &str,
     ) -> Result<Self, ValidationError> {
         validate_result_alias(alias)?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         let expr = search::try_agg(spec, visibility)?.try_into_expr()?;
         self = self.expr_as(expr, alias);
-        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         Ok(self)
     }
 
@@ -546,9 +573,10 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         alias: &str,
     ) -> Result<Self, ValidationError> {
         validate_result_alias(alias)?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         let expr = search::try_agg(spec, visibility)?.try_over()?;
         self = self.expr_as(expr, alias);
-        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         Ok(self)
     }
 
@@ -559,10 +587,11 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         alias: &str,
     ) -> Result<Self, ValidationError> {
         validate_result_alias(alias)?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         let inner = search::try_agg(spec, visibility)?;
         let expr = search::combine_agg(inner)?.try_over()?;
         self = self.expr_as(expr, alias);
-        validate_select_agg_visibility(QuerySelect::query(&mut self))?;
+        validate_select_for_agg(QuerySelect::query(&mut self))?;
         Ok(self)
     }
 
@@ -585,8 +614,9 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         col: E::Column,
         metric: VectorMetric,
         rhs: impl IntoPdbVector,
+        tiebreak: E::Column,
     ) -> Result<Self, ValidationError> {
-        self.pdb_order_by_distance_with_tiebreaks(col, metric, rhs, std::iter::empty())
+        self.pdb_order_by_distance_with_tiebreaks(col, metric, rhs, [tiebreak])
     }
 
     fn pdb_order_by_distance_with_tiebreaks<I>(
@@ -600,18 +630,37 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         I: IntoIterator<Item = E::Column>,
     {
         let tiebreaks: Vec<E::Column> = tiebreaks.into_iter().collect();
+        if tiebreaks.is_empty() {
+            return Err(ValidationError::InvalidVectorOrder(
+                "vector distance ORDER BY requires at least one indexed tiebreaker column (such as id)"
+                    .into(),
+            ));
+        }
         if tiebreaks.len() > MAX_VECTOR_TIEBREAKERS {
             return Err(ValidationError::TooManyVectorTiebreakers {
                 count: tiebreaks.len(),
                 max: MAX_VECTOR_TIEBREAKERS,
             });
         }
+        validate_no_where_vector_distance(QuerySelect::query(&mut self))?;
         let dist = vector::distance((col.entity_name(), col), metric, rhs)?;
         self = self.order_by_with_nulls(dist, Order::Asc, NullOrdering::Last);
         for tb in tiebreaks {
             self = self.order_by_asc(tb);
         }
         validate_no_score_and_vector(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_order_by_top_k<I>(mut self, cols: I) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = (E::Column, Order)>,
+    {
+        let cols: Vec<(E::Column, Order)> = cols.into_iter().collect();
+        validate_field_top_k_keys(cols.len())?;
+        for (col, order) in cols {
+            self = self.order_by(col, order);
+        }
         Ok(self)
     }
 
@@ -636,6 +685,11 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
 
     fn pdb_join_require_limit(mut self) -> Result<Self, ValidationError> {
         join::require_limit(QuerySelect::query(&mut self))?;
+        Ok(self)
+    }
+
+    fn pdb_join_validate(mut self, pushdown: &JoinPushdown) -> Result<Self, ValidationError> {
+        pushdown.validate_select(QuerySelect::query(&mut self))?;
         Ok(self)
     }
 
