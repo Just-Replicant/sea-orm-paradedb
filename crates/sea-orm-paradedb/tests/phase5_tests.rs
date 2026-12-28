@@ -161,9 +161,8 @@ fn sea_orm_vector_search_unfiltered_ann_and_score_rejection() {
             VectorMetric::Cosine,
             q.clone(),
             [mock_items::Column::Id],
+            10,
         )
-        .unwrap()
-        .pdb_limit(10)
         .unwrap();
 
     let sql = filtered.build(DbBackend::Postgres).sql;
@@ -215,6 +214,7 @@ fn sea_orm_vector_search_unfiltered_ann_and_score_rejection() {
             VectorMetric::Cosine,
             q,
             mock_items::Column::Id,
+            10,
         )
         .unwrap_err();
     assert_eq!(err, ValidationError::ScoreAndVectorOrderUnsupported);
@@ -444,6 +444,7 @@ fn sea_orm_field_top_k_keys_and_where_distance_validation() {
             VectorMetric::Cosine,
             vec![0.1_f32, 0.2],
             mock_items::Column::Id,
+            10,
         )
         .unwrap_err();
     assert_eq!(
@@ -458,6 +459,7 @@ fn sea_orm_field_top_k_keys_and_where_distance_validation() {
             VectorMetric::Cosine,
             vec![0.1_f32, 0.2],
             std::iter::empty::<mock_items::Column>(),
+            10,
         )
         .unwrap_err();
     assert!(matches!(no_tb_err, ValidationError::InvalidVectorOrder(_)));
@@ -534,4 +536,116 @@ fn standalone_pdb_agg_as_casts_param_to_jsonb_and_rrf_casts_score_to_float8() {
         rrf_sql.contains("SUM(\"weight\")::float8 AS \"score\""),
         "hybrid RRF must cast fused score to float8: {rrf_sql}"
     );
+}
+
+#[test]
+fn sea_orm_pdb_order_by_distance_requires_limit_and_threshold_helper() {
+    let q = vec![0.1_f32, 0.2, 0.3];
+    // limit == 0 is rejected
+    let zero_err = mock_items::Entity::find()
+        .pdb_all(mock_items::Column::Id)
+        .pdb_order_by_distance(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            q.clone(),
+            mock_items::Column::Id,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(zero_err, ValidationError::MissingVectorLimit);
+
+    // Non-zero limit applies ORDER BY ... ASC NULLS LAST and LIMIT directly,
+    // and chains cleanly into pdb_filter_distance_threshold
+    let outer = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Id)
+        .pdb_select_distance(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            q.clone(),
+            "distance",
+        )
+        .unwrap()
+        .pdb_all(mock_items::Column::Id)
+        .pdb_order_by_distance(
+            mock_items::Column::Embedding,
+            VectorMetric::Cosine,
+            q,
+            mock_items::Column::Id,
+            20,
+        )
+        .unwrap()
+        .pdb_filter_distance_threshold("distance", 0.35, true)
+        .unwrap();
+
+    let (sql, _) = outer.build(sea_query::PostgresQueryBuilder);
+    assert!(sql.contains("ASC NULLS LAST"), "sql={sql}");
+    assert!(sql.contains("LIMIT"), "sql={sql}");
+    assert!(sql.contains("pdb_vector_candidates"), "sql={sql}");
+    assert!(
+        sql.contains("<="),
+        "inclusive threshold must emit <=: {sql}"
+    );
+}
+
+#[test]
+fn sea_orm_pdb_agg_filtered_helpers_emit_sql_filter_clauses() {
+    use sea_query::Expr;
+
+    // 1. Standalone filtered pdb.agg
+    let standalone = mock_items::Entity::find()
+        .select_only()
+        .pdb_all(mock_items::Column::Id)
+        .pdb_agg_filtered_as(
+            Agg::terms("category").size(10),
+            AggregateVisibility::Transaction,
+            Expr::col(mock_items::Column::InStock).eq(true),
+            "in_stock_categories",
+        )
+        .unwrap();
+    let sql_s = standalone.build(DbBackend::Postgres).sql;
+    assert!(sql_s.contains("pdb.agg("), "sql={sql_s}");
+    assert!(sql_s.contains("FILTER (WHERE"), "sql={sql_s}");
+    assert!(sql_s.contains(r#"AS "in_stock_categories""#), "sql={sql_s}");
+
+    // 2. Window facet filtered pdb.agg(...) FILTER (WHERE ...) OVER ()
+    let windowed = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Id)
+        .pdb_all(mock_items::Column::Id)
+        .pdb_agg_over_filtered_as(
+            Agg::avg("rating"),
+            AggregateVisibility::Transaction,
+            Expr::col(mock_items::Column::InStock).eq(true),
+            "in_stock_avg_rating",
+        )
+        .unwrap()
+        .pdb_limit(5)
+        .unwrap();
+    let sql_w = windowed.build(DbBackend::Postgres).sql;
+    assert!(sql_w.contains("FILTER (WHERE"), "sql={sql_w}");
+    assert!(sql_w.contains("OVER ()"), "sql={sql_w}");
+
+    // 3. Grouped combine_agg with inner and outer SQL FILTER clauses
+    let grouped = mock_items::Entity::find()
+        .select_only()
+        .column(mock_items::Column::Category)
+        .pdb_all(mock_items::Column::Id)
+        .group_by(mock_items::Column::Category)
+        .pdb_combine_agg_over_filtered_as(
+            Agg::value_count("id"),
+            AggregateVisibility::Transaction,
+            Some(Expr::col(mock_items::Column::InStock).eq(true)),
+            Some(Expr::col(mock_items::Column::Rating).gte(3)),
+            "filtered_total",
+        )
+        .unwrap();
+    let sql_g = grouped.build(DbBackend::Postgres).sql;
+    assert!(sql_g.contains("pdb.combine_agg("), "sql={sql_g}");
+    assert_eq!(
+        sql_g.matches("FILTER (WHERE").count(),
+        2,
+        "expected both inner and outer FILTER clauses: {sql_g}"
+    );
+    assert!(sql_g.contains("OVER ()"), "sql={sql_g}");
 }
