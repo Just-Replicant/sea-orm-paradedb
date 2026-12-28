@@ -49,3 +49,7 @@ sea-orm-migration = { version = "2.0", default-features = false, features = ["sq
 [[example]]
 name = "mock_items_search"
 required-features = ["macros", "migration"]
+
+[[example]]
+name = "facets_vector_hybrid"
+required-features = ["migration"]
