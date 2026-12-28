@@ -435,7 +435,8 @@ fn vector_order_rules_and_score_plus_vector_rejection() {
         .from(Alias::new("mock_items"))
         .and_where(Expr::col(Alias::new("description")).pdb_match_any("shoes"))
         .limit(10);
-    let err = vector::order_by_distance(&mut mixed, dist.clone(), [Alias::new("id")]).unwrap_err();
+    let err =
+        vector::order_by_distance(&mut mixed, dist.clone(), [Alias::new("id")], 10).unwrap_err();
     assert_eq!(err, ValidationError::ScoreAndVectorOrderUnsupported);
 
     // Also rejected when forced onto SelectStatement
@@ -488,6 +489,7 @@ fn vector_order_rules_and_score_plus_vector_rejection() {
             Alias::new("d"),
             Alias::new("e"),
         ],
+        5,
     )
     .unwrap_err();
     assert_eq!(
@@ -757,7 +759,7 @@ fn where_vector_distance_and_empty_tiebreakers_are_rejected() {
         .column(Alias::new("id"))
         .from(Alias::new("mock_items"));
     assert!(matches!(
-        vector::order_by_distance(&mut no_tb, dist, std::iter::empty::<Alias>()),
+        vector::order_by_distance(&mut no_tb, dist.clone(), std::iter::empty::<Alias>(), 5),
         Err(ValidationError::InvalidVectorOrder(_))
     ));
 }
@@ -940,5 +942,361 @@ fn join_validation_accepts_vector_order_on_inner_join_and_rejects_outer_join() {
     assert!(matches!(
         join::require_limit(&vec_missing_nulls),
         Err(ValidationError::InvalidVectorOrder(_))
+    ));
+}
+
+#[test]
+fn vector_order_by_distance_requires_nonzero_limit() {
+    let dist = vector::cosine_distance(Alias::new("embedding"), vec![0.1_f32, 0.2]).unwrap();
+    let mut sel = Query::select();
+    sel.column(Alias::new("id")).from(Alias::new("mock_items"));
+    let err = vector::order_by_distance(&mut sel, dist.clone(), [Alias::new("id")], 0).unwrap_err();
+    assert_eq!(err, ValidationError::MissingVectorLimit);
+
+    vector::order_by_distance(&mut sel, dist, [Alias::new("id")], 7).unwrap();
+    let (sql, vals) = sel.build(PostgresQueryBuilder);
+    assert!(sql.contains("ASC NULLS LAST"), "sql={sql}");
+    assert!(sql.contains("LIMIT $2"), "sql={sql}");
+    assert_eq!(vals.0.len(), 2);
+}
+
+#[test]
+fn hybrid_rrf_binds_query_vector_once_and_reuses_placeholder() {
+    // 1. Standard BM25 + Vector branch:
+    //    text branch binds $1 (query), $2 (limit)
+    //    vector branch MUST bind $3::pdb.vector ONCE and reuse $3::pdb.vector in both RANK() and ORDER BY,
+    //    followed by $4 (vector branch limit), $5 (final limit).
+    let (sql, values) = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .column(Alias::new("description"))
+        .k(60)
+        .text(
+            RrfBranch::bm25()
+                .match_any(Alias::new("description"), "running shoes")
+                .tiebreak(Alias::new("id"))
+                .limit(100)
+                .weight(1.0),
+        )
+        .vector(
+            RrfBranch::cosine(Alias::new("embedding"), vec![0.1_f32, 0.2, 0.3])
+                .tiebreak(Alias::new("id"))
+                .limit(100)
+                .weight(0.7),
+        )
+        .limit(10)
+        .build_sql()
+        .unwrap();
+
+    assert_eq!(
+        sql.matches("$3::pdb.vector").count(),
+        2,
+        "vector placeholder $3::pdb.vector must be reused in both RANK() and ORDER BY: {sql}"
+    );
+    assert!(
+        !sql.contains("$4::pdb.vector"),
+        "vector must NOT be bound a second time as $4::pdb.vector: {sql}"
+    );
+    assert_eq!(
+        values.0.len(),
+        5,
+        "expected exactly 5 bound params, got {values:?}"
+    );
+    assert_eq!(
+        format!("{:?}", values.0[2]),
+        r#"String(Some("[0.1,0.2,0.3]"))"#,
+        "3rd bound param ($3) must be the query vector"
+    );
+    let vec_occurrences = values
+        .0
+        .iter()
+        .filter(|v| format!("{v:?}").contains("[0.1,0.2,0.3]"))
+        .count();
+    assert_eq!(
+        vec_occurrences, 1,
+        "query vector must appear only once in Values: {values:?}"
+    );
+
+    // 2. With shared_filter (binds parameter in WHERE of BOTH branches):
+    //    text branch: $1 (in_stock), $2 (match_any), $3 (limit)
+    //    vector branch: SELECT RANK() binds $4::pdb.vector FIRST, WHERE binds $5 (in_stock),
+    //                   ORDER BY reuses $4::pdb.vector, LIMIT binds $6; final LIMIT binds $7.
+    let (sql_sf, vals_sf) = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .column(Alias::new("description"))
+        .shared_filter(Expr::col(Alias::new("in_stock")).eq(true))
+        .text(
+            RrfBranch::bm25()
+                .match_any(Alias::new("description"), "running shoes")
+                .tiebreak(Alias::new("id"))
+                .limit(50)
+                .weight(1.0),
+        )
+        .vector(
+            RrfBranch::cosine(Alias::new("embedding"), vec![1.0_f32, 0.5])
+                .tiebreak(Alias::new("id"))
+                .limit(50)
+                .weight(0.7),
+        )
+        .limit(10)
+        .build_sql()
+        .unwrap();
+
+    assert_eq!(
+        sql_sf.matches("$4::pdb.vector").count(),
+        2,
+        "with shared_filter, vector placeholder $4::pdb.vector must be reused twice: {sql_sf}"
+    );
+    assert_eq!(vals_sf.0.len(), 7, "vals_sf={vals_sf:?}, sql={sql_sf}");
+    assert_eq!(
+        format!("{:?}", vals_sf.0[3]),
+        r#"String(Some("[1,0.5]"))"#,
+        "$4 must be the query vector"
+    );
+
+    // 3. Vector branch FIRST, BM25 branch SECOND + PgVector RHS (::vector):
+    //    vector branch: $1::vector in both RANK() and ORDER BY, $2 (limit)
+    //    text branch: $3 (match_any), $4 (limit)
+    //    final limit: $5
+    let (sql_vf, vals_vf) = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .branch(
+            "vec_first",
+            RrfBranch::vector(
+                Alias::new("embedding"),
+                VectorMetric::L2,
+                vector::PgVector(vec![0.25_f32, 0.75]),
+            )
+            .tiebreak(Alias::new("id"))
+            .limit(20)
+            .weight(0.8),
+        )
+        .branch(
+            "bm25_second",
+            RrfBranch::bm25()
+                .match_any(Alias::new("description"), "shoes")
+                .tiebreak(Alias::new("id"))
+                .limit(20)
+                .weight(1.0),
+        )
+        .limit(5)
+        .build_sql()
+        .unwrap();
+
+    assert_eq!(
+        sql_vf.matches("$1::vector").count(),
+        2,
+        "vector-first PgVector branch must reuse $1::vector twice: {sql_vf}"
+    );
+    assert_eq!(vals_vf.0.len(), 5, "vals_vf={vals_vf:?}");
+    assert_eq!(
+        format!("{:?}", vals_vf.0[0]),
+        r#"String(Some("[0.25,0.75]"))"#,
+        "$1 must be the PgVector query"
+    );
+
+    // 4. Two vector branches + one BM25 branch: each vector branch binds once and reuses its own $N
+    let (sql_two_vec, vals_two_vec) = hybrid::rrf()
+        .from(Alias::new("mock_items"))
+        .key(Alias::new("id"))
+        .text(
+            RrfBranch::bm25()
+                .match_any(Alias::new("description"), "shoes")
+                .limit(25),
+        )
+        .branch(
+            "vec_title",
+            RrfBranch::cosine(Alias::new("title_emb"), vec![1.0_f32, 0.0]).limit(25),
+        )
+        .branch(
+            "vec_body",
+            RrfBranch::cosine(Alias::new("body_emb"), vec![0.0_f32, 1.0]).limit(25),
+        )
+        .limit(5)
+        .build_sql()
+        .unwrap();
+
+    assert_eq!(
+        sql_two_vec.matches("$3::pdb.vector").count(),
+        2,
+        "first vector branch must reuse $3::pdb.vector: {sql_two_vec}"
+    );
+    assert_eq!(
+        sql_two_vec.matches("$5::pdb.vector").count(),
+        2,
+        "second vector branch must reuse $5::pdb.vector: {sql_two_vec}"
+    );
+    assert_eq!(vals_two_vec.0.len(), 7, "vals_two_vec={vals_two_vec:?}");
+    assert_eq!(
+        format!("{:?}", vals_two_vec.0[2]),
+        r#"String(Some("[1,0]"))"#
+    );
+    assert_eq!(
+        format!("{:?}", vals_two_vec.0[4]),
+        r#"String(Some("[0,1]"))"#
+    );
+}
+
+#[test]
+fn join_validators_support_paradedb_semi_and_anti_shapes() {
+    // 1. SEMI join via IN (SELECT ...)
+    let mut sub_in = Query::select();
+    sub_in
+        .column(Alias::new("id"))
+        .from(Alias::new("brands"))
+        .and_where(Expr::col(Alias::new("name")).pdb_match_any("acme"));
+
+    let mut semi_in_q = Query::select();
+    semi_in_q
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .and_where(
+            Expr::col((Alias::new("items"), Alias::new("description"))).pdb_match_any("shoes"),
+        )
+        .and_where(join::semi_in(
+            (Alias::new("items"), Alias::new("brand_id")),
+            sub_in,
+        ))
+        .limit(10);
+
+    assert!(join::select_has_join(&semi_in_q));
+    assert!(join::select_has_semi_join(&semi_in_q));
+    assert!(!join::select_has_anti_join(&semi_in_q));
+    join::require_limit(&semi_in_q).unwrap();
+
+    let semi_desc = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .join_type(JoinType::Semi)
+        .join_key("items", "brand_id", "brands", "id")
+        .limit(10);
+    semi_desc.validate_select(&semi_in_q).unwrap();
+
+    // 2. SEMI join via EXISTS (SELECT ...)
+    let mut sub_exists = Query::select();
+    sub_exists
+        .expr(Expr::val(1))
+        .from(Alias::new("brands"))
+        .and_where(
+            Expr::col((Alias::new("brands"), Alias::new("id")))
+                .equals((Alias::new("items"), Alias::new("brand_id"))),
+        )
+        .and_where(Expr::col((Alias::new("brands"), Alias::new("name"))).pdb_match_any("acme"));
+
+    let mut semi_exists_q = Query::select();
+    semi_exists_q
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .and_where(
+            Expr::col((Alias::new("items"), Alias::new("description"))).pdb_match_any("shoes"),
+        )
+        .and_where(join::semi_exists(sub_exists))
+        .limit(10);
+
+    assert!(join::select_has_semi_join(&semi_exists_q));
+    assert!(!join::select_has_anti_join(&semi_exists_q));
+    join::require_limit(&semi_exists_q).unwrap();
+    semi_desc.validate_select(&semi_exists_q).unwrap();
+
+    // 3. SEMI join with vector distance ORDER BY (allowed in ParadeDB 0.28.3)
+    let mut sub_vec = Query::select();
+    sub_vec
+        .column(Alias::new("id"))
+        .from(Alias::new("brands"))
+        .and_where(Expr::col(Alias::new("name")).pdb_match_any("acme"));
+    let dist = vector::cosine_distance(
+        (Alias::new("items"), Alias::new("embedding")),
+        vec![1.0_f32, 0.0],
+    )
+    .unwrap();
+    let mut semi_vec_q = Query::select();
+    semi_vec_q
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .and_where(join::semi_in(
+            (Alias::new("items"), Alias::new("brand_id")),
+            sub_vec,
+        ));
+    vector::order_by_distance(
+        &mut semi_vec_q,
+        dist.clone(),
+        [(Alias::new("items"), Alias::new("id"))],
+        10,
+    )
+    .unwrap();
+    join::require_limit(&semi_vec_q).unwrap();
+    semi_desc.validate_select(&semi_vec_q).unwrap();
+
+    // 4. ANTI join via NOT EXISTS (SELECT ...) and NOT IN (SELECT ...)
+    let mut sub_anti = Query::select();
+    sub_anti
+        .expr(Expr::val(1))
+        .from(Alias::new("brands"))
+        .and_where(
+            Expr::col((Alias::new("brands"), Alias::new("id")))
+                .equals((Alias::new("items"), Alias::new("brand_id"))),
+        )
+        .and_where(Expr::col((Alias::new("brands"), Alias::new("name"))).pdb_match_any("blocked"));
+
+    let mut anti_q = Query::select();
+    anti_q
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .and_where(
+            Expr::col((Alias::new("items"), Alias::new("description"))).pdb_match_any("shoes"),
+        )
+        .and_where(join::anti_not_exists(sub_anti))
+        .limit(10);
+
+    assert!(join::select_has_join(&anti_q));
+    assert!(join::select_has_anti_join(&anti_q));
+    assert!(!join::select_has_semi_join(&anti_q));
+    join::require_limit(&anti_q).unwrap();
+
+    let anti_desc = JoinPushdown::new()
+        .table("items")
+        .table("brands")
+        .join_type(JoinType::Anti)
+        .join_key("items", "brand_id", "brands", "id")
+        .limit(10);
+    anti_desc.validate_select(&anti_q).unwrap();
+
+    // Mismatched JoinType::Semi on an ANTI query is rejected
+    assert!(matches!(
+        semi_desc.validate_select(&anti_q),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+    // Mismatched JoinType::Anti on a SEMI query is rejected
+    assert!(matches!(
+        anti_desc.validate_select(&semi_in_q),
+        Err(ValidationError::InvalidJoinConfig(_))
+    ));
+
+    // Vector distance ORDER BY on ANTI join is rejected
+    let mut sub_anti_vec = Query::select();
+    sub_anti_vec
+        .column(Alias::new("id"))
+        .from(Alias::new("brands"))
+        .and_where(Expr::col(Alias::new("name")).pdb_match_any("blocked"));
+    let mut anti_vec_q = Query::select();
+    anti_vec_q
+        .column((Alias::new("items"), Alias::new("id")))
+        .from(Alias::new("items"))
+        .and_where(join::anti_not_in(
+            (Alias::new("items"), Alias::new("brand_id")),
+            sub_anti_vec,
+        ));
+    vector::order_by_distance(
+        &mut anti_vec_q,
+        dist,
+        [(Alias::new("items"), Alias::new("id"))],
+        10,
+    )
+    .unwrap();
+    assert!(matches!(
+        join::require_limit(&anti_vec_q),
+        Err(ValidationError::InvalidJoinConfig(_))
     ));
 }
