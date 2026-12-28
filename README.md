@@ -138,8 +138,8 @@ PARADEDB_TEST_URL=postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test \
 
 ## 0.1.0 scope & roadmap
 
-- **0.1.0 (this release)**: All 13 ParadeDB tokenizers, token filters, index/synonym DDL, concurrent migrations, lexical search operators (`@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`), query builders, RHS modifiers, proximity, synonyms, BM25 scoring, snippet highlighting, `#[derive(ParadeDbSearchResult)]`, diagnostics, `EXPLAIN` pushdown verification, and dual parity audit (`api.json5` + full ParadeDB SQL function reference). Distance operators, aggregates, hybrid RRF, and join helpers ship in 0.2.0.
-- **0.2.0 (planned)**: Typed `pdb.agg` / `pdb.combine_agg` window facets, opt-in aggregate pushdown, vector distance operators (`<->`, `<=>`, `<#>`) and filtered ANN, hybrid Reciprocal Rank Fusion (RRF), and `ParadeDB Join Scan` helpers.
+- **0.1.0**: All 13 ParadeDB tokenizers, token filters, index/synonym DDL, concurrent migrations, lexical search operators (`@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`), query builders, RHS modifiers, proximity, synonyms, BM25 scoring, snippet highlighting, `#[derive(ParadeDbSearchResult)]`, diagnostics, `EXPLAIN` pushdown verification, and dual parity audit (`api.json5` + full ParadeDB SQL function reference).
+- **Phase 5 (implemented, pending live `pg_search` 0.28.1+ CI verification before 0.2.0 release)**: Typed `pdb.agg` / `pdb.combine_agg` window facets, opt-in aggregate pushdown (`.pdb_all(key)`), vector distance operators (`<->`, `<=>`, `<#>`), both unfiltered ANN shapes, outer-query distance thresholds with `ORDER BY distance`, `#[paradedb(distance)]` projection, hybrid Reciprocal Rank Fusion (RRF), and `ParadeDB Join Scan` helpers.
 
 ## Testing & Verification
 

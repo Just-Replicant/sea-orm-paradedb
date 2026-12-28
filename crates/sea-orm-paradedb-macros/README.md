@@ -28,4 +28,4 @@ The compiling example lives on [`sea_orm_paradedb::search_result`](https://docs.
 
 Supported field attributes are `score`, `explain_score`, `snippet`, `snippets`, `snippet_positions`, and `distance`.
 
-Use `ParadeDbSelectExt::pdb_project::<ItemHit>(...)` to add the matching `pdb.score` / snippet columns. Distance projection is reserved for 0.2.0 and is rejected by `pdb_project` in this release.
+Use `ParadeDbSelectExt::pdb_project::<ItemHit>(...)` to add the matching `pdb.score`, snippet, or `distance` columns (supplying the distance expression via `ParadeDbProjection::distance(...)`; combining `distance` with `score` or `explain_score` is rejected).
