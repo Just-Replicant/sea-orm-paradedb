@@ -484,7 +484,7 @@ impl RrfBuilder {
         let mut fused_select = Query::select();
         fused_select
             .column(key.clone())
-            .expr_as(Expr::cust("SUM(\"weight\")"), score_alias.clone())
+            .expr_as(Expr::cust("SUM(\"weight\")::float8"), score_alias.clone())
             .from_subquery(union_select.expect("at least 2 branches"), Alias::new("u"))
             .group_by_col(key.clone());
 

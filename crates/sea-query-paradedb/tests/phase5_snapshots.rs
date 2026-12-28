@@ -553,7 +553,10 @@ fn hybrid_rrf_cte_builds_expected_sql_and_validates() {
     );
     assert!(sql.contains("0.7 / (60 + \"rank\")"), "sql={sql}");
     assert!(sql.contains("UNION ALL"), "sql={sql}");
-    assert!(sql.contains("SUM(\"weight\") AS \"score\""), "sql={sql}");
+    assert!(
+        sql.contains("SUM(\"weight\")::float8 AS \"score\""),
+        "sql={sql}"
+    );
     assert!(!values.0.is_empty());
 
     // Validation errors
