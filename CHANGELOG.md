@@ -29,6 +29,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(workspace)* add 0.3.0 search APIs, macros, and SeaORM 1.1 crate
 
+## [0.3.0](https://github.com/Just-Replicant/sea-orm-paradedb/releases/tag/sea-orm-1-paradedb-v0.3.0) - 2026-12-29
+
+### Added
+
+- *(workspace)* add 0.3.0 search APIs, macros, and SeaORM 1.1 crate
+
+## [0.3.0](https://github.com/Just-Replicant/sea-orm-paradedb/compare/sea-orm-paradedb-v0.2.2...sea-orm-paradedb-v0.3.0) - 2026-12-29
+
+### Added
+
+- *(workspace)* add 0.3.0 search APIs, macros, and SeaORM 1.1 crate
+
+## [0.3.0](https://github.com/Just-Replicant/sea-orm-paradedb/compare/sea-orm-paradedb-macros-v0.2.2...sea-orm-paradedb-macros-v0.3.0) - 2026-12-29
+
+### Added
+
+- *(workspace)* add 0.3.0 search APIs, macros, and SeaORM 1.1 crate
+
+## [0.3.0](https://github.com/Just-Replicant/sea-orm-paradedb/compare/sea-query-paradedb-v0.2.2...sea-query-paradedb-v0.3.0) - 2026-12-29
+
+### Added
+
+- *(workspace)* add 0.3.0 search APIs, macros, and SeaORM 1.1 crate
+
 ## [0.3.0] - 2026-12-29
 
 ### Breaking Changes
