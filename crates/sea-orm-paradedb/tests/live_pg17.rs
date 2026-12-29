@@ -1010,7 +1010,9 @@ async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
             ParadeDbField::col(MockItems::Category)
                 .with_tokenizer(Tokenizer::literal(LiteralOptions::default())),
         )
-        .field(ParadeDbField::col(MockItems::Rating));
+        .field(ParadeDbField::col(MockItems::Rating))
+        .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
+        .quantization(Quantization::disabled());
     manager.create_paradedb_index(idx).await.unwrap();
     assert_index_ready(&db, idx_name).await;
 
@@ -1159,12 +1161,8 @@ async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
         .unwrap();
     let _ = diagnostics::index_layer_info(&db).await.unwrap();
 
-    live_phase3_synonym_and_vector_diagnostics(&db, &manager, table).await;
+    live_phase3_synonym_and_vector_diagnostics(&db, &manager, idx_name).await;
 
-    manager
-        .drop_paradedb_index("phase3_vector_idx", true)
-        .await
-        .unwrap();
     manager
         .drop_paradedb_index("phase3_syn_idx", true)
         .await
@@ -1181,11 +1179,18 @@ async fn live_pg17_phase3_scoring_snippets_and_diagnostics() {
 async fn live_phase3_synonym_and_vector_diagnostics(
     db: &sea_orm::DatabaseConnection,
     manager: &SchemaManager<'_>,
-    table: &str,
+    idx_name: &str,
 ) {
     use sea_orm_paradedb::diagnostics;
-    use sea_orm_paradedb::indexing::{Quantization, VectorField, VectorMetric};
 
+    manager
+        .drop_paradedb_index("phase3_syn_idx", true)
+        .await
+        .unwrap();
+    manager
+        .drop_synonym_table(SynonymTableDropStatement::new("phase3_synonyms").if_exists())
+        .await
+        .unwrap();
     manager
         .create_synonym_table(SynonymTableCreateStatement::new("phase3_synonyms").if_not_exists())
         .await
@@ -1210,30 +1215,21 @@ async fn live_phase3_synonym_and_vector_diagnostics(
         "expected pdb.synonym_expansion rows for sneakers"
     );
 
-    let vector_idx = ParadeDbIndex::create("phase3_vector_idx")
-        .on(table.to_owned())
-        .key(MockItems::Id)
-        .field(ParadeDbField::col(MockItems::Description))
-        .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
-        .quantization(Quantization::disabled());
-    manager.create_paradedb_index(vector_idx).await.unwrap();
-    assert_index_ready(db, "phase3_vector_idx").await;
-
     let dims = diagnostics::vector_dims(db, "[1,2,3,4,5,6,7,8]")
         .await
         .unwrap();
     assert_eq!(dims, 8);
-    let _ = diagnostics::vector_info(db, "phase3_vector_idx", "embedding")
+    let _ = diagnostics::vector_info(db, idx_name, "embedding")
         .await
         .unwrap();
-    let config = diagnostics::vector_config(db, "phase3_vector_idx", "embedding")
+    let config = diagnostics::vector_config(db, idx_name, "embedding")
         .await
         .unwrap();
     assert!(!config.is_empty());
-    let _ = diagnostics::vector_clusters(db, "phase3_vector_idx", "embedding")
+    let _ = diagnostics::vector_clusters(db, idx_name, "embedding")
         .await
         .unwrap();
-    let _ = diagnostics::vector_estimator_info(db, "phase3_vector_idx", "embedding", None)
+    let _ = diagnostics::vector_estimator_info(db, idx_name, "embedding", None)
         .await
         .unwrap();
 }
