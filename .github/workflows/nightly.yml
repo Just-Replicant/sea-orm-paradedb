@@ -38,7 +38,9 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@${{ matrix.rust-version }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust-version }}
       - uses: Swatinem/rust-cache@v2
       - name: Record ParadeDB image digest
         run: docker image inspect paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }} --format '{{index .RepoDigests 0}}'

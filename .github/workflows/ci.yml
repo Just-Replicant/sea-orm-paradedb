@@ -84,16 +84,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo publish --dry-run --locked -p sea-query-paradedb
       - run: cargo publish --dry-run --locked -p sea-orm-paradedb-macros
-      - name: Verify sea-orm-paradedb packaging
-        run: |
-          query_status=$(curl -s -o /dev/null -w "%{http_code}" https://crates.io/api/v1/crates/sea-query-paradedb)
-          macros_status=$(curl -s -o /dev/null -w "%{http_code}" https://crates.io/api/v1/crates/sea-orm-paradedb-macros)
-          if [ "$query_status" = "200" ] && [ "$macros_status" = "200" ]; then
-            cargo publish --dry-run --locked -p sea-orm-paradedb
-          else
-            echo "Dependency crates are not on crates.io yet; listing the sea-orm-paradedb package instead of a full publish dry-run."
-            cargo package --locked --list -p sea-orm-paradedb
-          fi
+      - run: cargo publish --dry-run --locked -p sea-orm-paradedb
 
   semver:
     name: semver-checks
@@ -103,16 +94,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-semver-checks
-      - name: Compare against published 0.1.0 when it exists
+      - name: Compare against published crates.io versions
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" https://crates.io/api/v1/crates/sea-orm-paradedb)
-          if [ "$status" = "200" ]; then
-            cargo semver-checks -p sea-query-paradedb
-            cargo semver-checks -p sea-orm-paradedb-macros
-            cargo semver-checks -p sea-orm-paradedb --features default
-          else
-            echo "sea-orm-paradedb is unpublished; cargo semver-checks starts after the manual 0.1.0 release."
-          fi
+          cargo semver-checks -p sea-query-paradedb
+          cargo semver-checks -p sea-orm-paradedb-macros
+          cargo semver-checks -p sea-orm-paradedb --features default
 
   deny:
     name: cargo-deny

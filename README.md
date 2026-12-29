@@ -190,13 +190,7 @@ Set `PARADEDB_REQUIRE_FLOOR=1` to fail when `pg_search` is below `0.28.1`. CI do
 
 ## Publishing to crates.io
 
-Publish 0.2.0 in this order:
-
-1. `cargo publish --locked -p sea-query-paradedb`
-2. `cargo publish --locked -p sea-orm-paradedb-macros`
-3. `cargo publish --locked -p sea-orm-paradedb`
-
-Then confirm docs.rs builds, switch CI to `cargo publish --dry-run --locked -p sea-orm-paradedb`, enable crates.io trusted publishing, and restore the release-plz `push` trigger on `main`. Later releases go through release-plz.
+`0.2.0` is published for `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. Later releases go through release-plz on `main`. Tags use `{{ package }}-v{{ version }}`. crates.io trusted publishing is enabled, so the release workflow does not use `CARGO_REGISTRY_TOKEN`.
 
 ## License
 
