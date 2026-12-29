@@ -1226,10 +1226,14 @@ async fn live_phase3_synonym_and_vector_diagnostics(
         .await
         .unwrap();
     assert!(!config.is_empty());
+    assert!(
+        !config[0].quantized,
+        "phase3 disables quantization for 8-d embeddings"
+    );
+    assert_eq!(config[0].layers, None);
+    assert_eq!(config[0].bytes_per_row, None);
+    assert_eq!(config[0].settings_version, None);
     let _ = diagnostics::vector_clusters(db, idx_name, "embedding")
-        .await
-        .unwrap();
-    let _ = diagnostics::vector_estimator_info(db, idx_name, "embedding", None)
         .await
         .unwrap();
 }

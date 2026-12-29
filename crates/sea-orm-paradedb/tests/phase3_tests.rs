@@ -452,7 +452,9 @@ async fn diagnostics_async_helpers_with_mock_postgres() {
         .await
         .unwrap();
     assert!(vcfg[0].quantized);
-    assert_eq!(vcfg[0].layers, vec![8, 32]);
+    assert_eq!(vcfg[0].layers, Some(vec![8, 32]));
+    assert_eq!(vcfg[0].bytes_per_row, Some(64));
+    assert_eq!(vcfg[0].settings_version, Some(1));
 
     let sinfo = diagnostics::storage_info(&db, "search_idx").await.unwrap();
     assert_eq!(sinfo[0].max_offset, 12);
@@ -541,4 +543,26 @@ async fn diagnostics_reject_non_postgres_backend() {
     let db = MockDatabase::new(DatabaseBackend::Sqlite).into_connection();
     let err = diagnostics::version_info(&db).await.unwrap_err();
     assert!(err.to_string().contains("DbBackend::Postgres"));
+}
+
+#[tokio::test]
+async fn vector_config_decodes_null_quantization_fields() {
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(vec![
+            ("index_oid", Value::from(16384_i64)),
+            ("quantized", Value::from(false)),
+            ("layers", Value::from(None::<Vec<i32>>)),
+            ("bytes_per_row", Value::Int(None)),
+            ("settings_version", Value::Int(None)),
+        ])]])
+        .into_connection();
+
+    let config = diagnostics::vector_config(&db, "search_idx", "embedding")
+        .await
+        .unwrap();
+    assert_eq!(config.len(), 1);
+    assert!(!config[0].quantized);
+    assert_eq!(config[0].layers, None);
+    assert_eq!(config[0].bytes_per_row, None);
+    assert_eq!(config[0].settings_version, None);
 }

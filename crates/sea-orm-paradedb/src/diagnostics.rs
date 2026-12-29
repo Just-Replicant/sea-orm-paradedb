@@ -122,18 +122,22 @@ pub struct SynonymExpansionRow {
 }
 
 /// Row returned by `pdb.vector_config(index, field)`.
+///
+/// When quantization is disabled, ParadeDB returns `quantized = false` and
+/// `NULL` for [`Self::layers`], [`Self::bytes_per_row`], and
+/// [`Self::settings_version`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorConfig {
     /// PostgreSQL OID of the index (`index_oid::bigint`).
     pub index_oid: i64,
     /// Whether vector quantization is enabled.
     pub quantized: bool,
-    /// Configured quantization layer bit-widths.
-    pub layers: Vec<i32>,
-    /// Encoded bytes per vector row.
-    pub bytes_per_row: i32,
-    /// Settings version.
-    pub settings_version: i32,
+    /// Configured quantization layer bit-widths, or `None` when quantization is off.
+    pub layers: Option<Vec<i32>>,
+    /// Encoded bytes per vector row, or `None` when quantization is off.
+    pub bytes_per_row: Option<i32>,
+    /// Settings serialization version, or `None` when quantization is off.
+    pub settings_version: Option<i32>,
 }
 
 /// Row returned by `pdb.storage_info(index)`.
