@@ -30,8 +30,8 @@ vector = [
 macros = ["dep:sea-orm-paradedb-macros"]
 
 [dependencies]
-sea-query-paradedb = { path = "../sea-query-paradedb", version = "0.2.1" }
-sea-orm-paradedb-macros = { path = "../sea-orm-paradedb-macros", version = "0.2.1", optional = true }
+sea-query-paradedb.workspace = true
+sea-orm-paradedb-macros = { workspace = true, optional = true }
 sea-query.workspace = true
 sea-orm.workspace = true
 sea-orm-migration = { workspace = true, optional = true }
@@ -43,8 +43,8 @@ thiserror.workspace = true
 insta.workspace = true
 tokio.workspace = true
 sea-query = { workspace = true, features = ["derive"] }
-sea-orm = { version = "2.0", default-features = false, features = ["mock", "sqlx-postgres", "runtime-tokio", "with-json", "postgres-array"] }
-sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio"] }
+sea-orm = { workspace = true, features = ["mock", "sqlx-postgres", "runtime-tokio"] }
+sea-orm-migration = { workspace = true, features = ["sqlx-postgres", "runtime-tokio"] }
 
 [[example]]
 name = "mock_items_search"

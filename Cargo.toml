@@ -23,16 +23,18 @@ categories = ["database"]
 [workspace.dependencies]
 # Note: `postgres-range` is omitted because `sea-query-sqlx` 0.9.1 does not yet
 # handle `sea_query::Value::Range` / `ArrayType::Range` in its match arms.
-sea-query = { version = "1.0", default-features = false, features = [
+sea-query-paradedb = { path = "crates/sea-query-paradedb", version = "0.2.1" }
+sea-orm-paradedb-macros = { path = "crates/sea-orm-paradedb-macros", version = "0.2.1" }
+sea-query = { version = "1", default-features = false, features = [
   "backend-postgres",
   "postgres-array",
   "with-json",
 ] }
-sea-orm = { version = "2.0", default-features = false, features = [
+sea-orm = { version = "2", default-features = false, features = [
   "with-json",
   "postgres-array",
 ] }
-sea-orm-migration = { version = "2.0", default-features = false }
+sea-orm-migration = { version = "2", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "postgres",
@@ -44,3 +46,6 @@ thiserror = "2"
 insta = { version = "1", features = ["yaml"] }
 json5 = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
