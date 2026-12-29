@@ -1,6 +1,8 @@
-# sea-orm-paradedb: Architecture & Implementation Plan
+# sea-orm-paradedb: Complete Implementation Plan
 
-Best-practice blueprint for the published Rust ParadeDB integration crates for SeaORM 2.0 and SeaQuery 1.0. This repository is the published project: `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. The design follows ParadeDB's official ORM integrations (especially drizzle-paradedb) and `pg_search` 0.28.3 SQL syntax on PostgreSQL 15–19. NestRS 7.0.16 lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md) and starts after `sea-orm-paradedb` 0.2.0 is on crates.io.
+This repository publishes `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. The workspace already implements the original 0.1.0 and 0.2.0 surfaces at version `0.2.0`. None of the three crate names exist on crates.io yet. This plan is the remaining work for the first public release.
+
+**One phase. One release. Nothing deferred.** Behavior of existing helpers may change. Breaking public API changes are allowed because the crates are unpublished. The first crates.io versions are `0.3.0` for all three crates.
 
 **Sources:**
 
@@ -17,7 +19,10 @@ Best-practice blueprint for the published Rust ParadeDB integration crates for S
 - https://www.paradedb.com/docs/reference/indexing/indexing-partial
 - https://www.paradedb.com/docs/reference/configuration
 - https://www.paradedb.com/docs/reference/filtering-and-sorting/top-k
+- https://www.paradedb.com/docs/reference/filtering-and-sorting/filtering/external-indexes
 - https://www.paradedb.com/docs/reference/vector/querying
+- https://www.paradedb.com/docs/reference/vector/chunked-search
+- https://www.paradedb.com/docs/reference/vector/tuning
 - https://www.paradedb.com/docs/reference/full-text/highlight
 - https://www.paradedb.com/docs/reference/full-text/more-like-this
 - https://www.paradedb.com/docs/reference/full-text/score
@@ -25,90 +30,125 @@ Best-practice blueprint for the published Rust ParadeDB integration crates for S
 - https://www.paradedb.com/docs/reference/full-text/all
 - https://www.paradedb.com/docs/reference/full-text/synonyms/getting-started
 - https://www.paradedb.com/docs/reference/aggregates/overview
+- https://www.paradedb.com/docs/reference/aggregates/bucket/filters
 - https://www.paradedb.com/docs/reference/aggregates/limitations
 - https://www.paradedb.com/docs/reference/hybrid/rrf
 - https://www.paradedb.com/docs/reference/joins/overview
+- https://www.paradedb.com/docs/reference/sharding/citus
 - https://www.paradedb.com/docs/operate/index-maintenance/reindexing
 - https://www.paradedb.com/docs/operate/deploy/self-hosted/extension
+- https://www.paradedb.com/docs/operate/deploy/logical-replication/getting-started
+- https://www.paradedb.com/docs/operate/deploy/migrate-v1
+- https://www.paradedb.com/docs/project/changelog/0.28.4
 - https://www.paradedb.com/docs/concepts/limitations
+- https://www.paradedb.com/docs/start/schema-modeling
 - https://crates.io/crates/sea-orm
 - https://crates.io/crates/sea-query
-- https://www.nuget.org/packages/ParadeDB.EntityFrameworkCore
 - https://docs.rs/sea-orm-migration/2.0.4/sea_orm_migration/prelude/
 - https://release-plz.dev/docs/github/quickstart
 
 ## Table of Contents
 
-- [1. ParadeDB Official ORM Landscape](#1-paradedb-official-orm-landscape)
-- [2. Lessons Adopted from drizzle-paradedb](#2-lessons-adopted-from-drizzle-paradedb)
-- [3. Crate Naming, Workspace & Version Strategy](#3-crate-naming-workspace--version-strategy)
-- [4. Layered Architecture](#4-layered-architecture)
-- [5. Idiomatic Rust API Surface](#5-idiomatic-rust-api-surface)
-- [6. SeaQuery 1.0 DDL Gap & Migration Builder](#6-seaquery-10-ddl-gap--migration-builder)
-- [7. Reference Rust Examples](#7-reference-rust-examples)
-- [8. Testing, CI & Parity Governance](#8-testing-ci--parity-governance)
-- [9. Companion Boundary](#9-companion-boundary)
-- [10. Operations Notes](#10-operations-notes)
-- [11. Phased Implementation Roadmap](#11-phased-implementation-roadmap)
-- [12. Publishing with release-plz](#12-publishing-with-release-plz)
-- [13. Out of Scope](#13-out-of-scope)
+- [1. Current Baseline](#1-current-baseline)
+- [2. Target Versions and Release Shape](#2-target-versions-and-release-shape)
+- [3. ParadeDB ORM Landscape](#3-paradedb-orm-landscape)
+- [4. Lessons Adopted from Official ORMs](#4-lessons-adopted-from-official-orms)
+- [5. Crate Naming, Workspace and Features](#5-crate-naming-workspace-and-features)
+- [6. Layered Architecture](#6-layered-architecture)
+- [7. Behavior Changes Allowed in 0.3.0](#7-behavior-changes-allowed-in-030)
+- [8. Complete Public API](#8-complete-public-api)
+- [9. Indexing, JSON and Migrations](#9-indexing-json-and-migrations)
+- [10. Search, Ranking, Facets and Hybrid](#10-search-ranking-facets-and-hybrid)
+- [11. Vector, Chunks and Recall](#11-vector-chunks-and-recall)
+- [12. Joins, Pagination and Schema Shape](#12-joins-pagination-and-schema-shape)
+- [13. Diagnostics, GUCs and Operations](#13-diagnostics-gucs-and-operations)
+- [14. Macros, Types and Result Mapping](#14-macros-types-and-result-mapping)
+- [15. SeaORM 1.1 Compatibility Crate](#15-seaorm-11-compatibility-crate)
+- [16. Testing, CI and Parity](#16-testing-ci-and-parity)
+- [17. Documentation and Examples](#17-documentation-and-examples)
+- [18. Publishing](#18-publishing)
+- [19. Companion Boundary](#19-companion-boundary)
+- [20. Single Implementation Phase](#20-single-implementation-phase)
+- [21. Completion Checklist](#21-completion-checklist)
 
-## 1. ParadeDB Official ORM Landscape
+## 1. Current Baseline
 
-| Repository | Package | Stack | Module / API Shape | Baseline |
-| --- | --- | --- | --- | --- |
-| drizzle-paradedb | `@paradedb/drizzle-paradedb` (0.15.0) | TypeScript · Drizzle ORM 1.0+ · Node 22.12+ | search, indexing, tokenizer, diagnostics (4-module facade) | PG 15+ · `pg_search` 0.28.1+ |
-| sqlalchemy-paradedb | `sqlalchemy-paradedb` (0.22.0) | Python 3.11+ · SQLAlchemy 2.1+ | search, indexing, tokenizer, vector, facets, diagnostics, alembic | PG 15+ · `pg_search` 0.28.1+ |
-| django-paradedb | `django-paradedb` (0.22.0) | Python 3.11+ · Django 4.2+ | ParadeDB / Regex expressions, ParadeDBIndex, vector, diagnostics | PG 15+ · `pg_search` 0.28.1+ |
-| rails-paradedb | `rails-paradedb` (0.21.0) | Ruby 3.4+ · Rails 7.2+ | ActiveRecord `.search` / `.nearest` scopes, `add_paradedb_index`, `api.json5` | PG 15+ · `pg_search` 0.28.1+ |
-| efcore-paradedb | NuGet `ParadeDB.EntityFrameworkCore` **0.12.0** (21 Dec 2026) | C# · .NET 10+ / EF Core 10+ | `EF.Functions.*`, `PdbQuery`, `CreateParadeDbIndexAsync`, Diagnostics | PG 15+ · `pg_search` 0.28.1+ |
-| prisma-paradedb | `@paradedb/prisma-paradedb` is WIP | TypeScript | Starter code only; not ready for public consumption | — |
-| prisma/orm-extension-paradedb | `@prisma/orm-extension-paradedb` | TypeScript · Prisma ORM 8 | BM25 match/score helpers on Prisma Client | PG + `pg_search` |
+The workspace already ships, internally:
 
-Official ParadeDB ORM integrations under https://github.com/paradedb use the `<orm>-paradedb` naming convention, ship under the MIT license, and target PostgreSQL 15+. Current ParadeDB install docs support PostgreSQL 15 through 19. Current official ORM READMEs list `pg_search` 0.28.1+ as their floor. This crate targets 0.28.3 so vector, synonym, and 0.28 index options are first-class. Pin the stable 0.28.3 image. Track 0.29 pre-releases separately; keep CI on the stable image.
+- All 13 tokenizers, token filters, field options including `expand_dots`, `search_tokenizer`, full `WITH (...)` index options, synonym DDL, concurrent migrations, and `ParadeDbSchemaManagerExt`.
+- Lexical operators `@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`, query builders, modifiers, proximity, `pdb.expand`, scoring, snippets, diagnostics, and `EXPLAIN` pushdown assertions.
+- Typed `pdb.agg`, window facets, `pdb.combine_agg`, `.pdb_all(key)`, vector distances, unfiltered ANN shapes, outer distance thresholds, hybrid RRF, and join-pushdown helpers.
+- Dual parity audits against vendored `api.json5` and the ParadeDB SQL function reference.
 
-Parity uses two layers:
+Gaps that this plan closes:
 
-1. **Cross-ORM subset:** vendor `rails-paradedb` `api.json5`. The current manifest lists **10 operators**, **29 `pdb.*` functions**, and **19 `pdb.*` types/tokenizers**. Recount from the checked-in file; never hard-code a stale total.
-2. **Full SQL surface:** every user-facing function, cast, and diagnostic on the ParadeDB [SQL Function Reference](https://www.paradedb.com/docs/reference/sql-functions) and [Operator Reference](https://www.paradedb.com/docs/reference/operators-and-functions). `api.json5` omits many of those names, including `pdb.empty`, `pdb.match`, `pdb.match_disjunction`, `pdb.match_conjunction`, `pdb.term`, `pdb.phrase`, `pdb.range`, `pdb.fuzzy_term`, proximity builders, `pdb.schema`, `pdb.index_fields`, `pdb.index_info`, `pdb.version_info`, `pdb.vector_clusters`, `pdb.merge_info`, and `pdb.vacuum_info`. The SQL Function Reference also lists `pdb.vector_dims`, `pdb.layer_sizes`, `pdb.background_layer_sizes`, `pdb.combined_layer_sizes`, `pdb.storage_info`, `pdb.page_info`, `pdb.find_ctid`, and `pdb.merge_lock_garbage_collect`. Keep `pdb.explain_score`, `pdb.expand`, and `pdb.synonym_expansion` on the parity walk; they are documented on the scoring and synonym pages. Implement the full surface. Keep `api.json5` as the shared subset check.
+- ParadeDB `0.28.4` `pdb.json_dynamic` and `0.28.5` JSON / subquery notes are untracked. CI still pins `paradedb/paradedb:0.28.3-pg*`.
+- `TARGET_PG_SEARCH_VERSION` is `0.28.3`. Floor is `0.28.1`.
+- `Agg` has no typed `filters` bucket aggregation. Facet results decode as `serde_json::Value`.
+- There is no SeaORM `ColumnType` / `Value` mapping for `pdb.vector(N)`, so entities still treat embeddings as raw SQL.
+- There is no `#[derive(ParadeDbIndex)]`, no multi-field search helper, no autocomplete helper, no keyset pagination, and no chunked vector search helper.
+- Session GUC helpers, recall measurement, exact-search mode, Citus helpers, logical-replication DDL helpers, V1 SQL rewrite helpers, and `pg_stat_progress_create_index` polling are missing.
+- `sea-query` `postgres-range` stays off because `sea-query-sqlx` 0.9.1 cannot bind native ranges. `BoundRange` currently binds text and casts.
+- Default features omit `vector` and `macros`.
+- Checked fetch is opt-in. Ordinary `Select::all` still runs scored queries that lack `LIMIT`.
+- Live tests seed tables by hand. They do not call `pdb.create_paradedb_test_table`.
+- SeaORM 1.1 users have no crate.
+- The plan file still describes six unfinished phases.
 
-Prisma coverage lives in two places: `paradedb/prisma-paradedb` is marked WIP, and the published Prisma package is `@prisma/orm-extension-paradedb` (Apache-2.0).
+## 2. Target Versions and Release Shape
 
-## 2. Lessons Adopted from drizzle-paradedb
+| Item | Value |
+| --- | --- |
+| First public version | `0.3.0` for all three crates |
+| SeaORM | `2.0.x` (2.0.4+) and `sea-orm-migration` 2.0.x |
+| SeaQuery | `1.0.x` (1.0.2+) |
+| SeaORM 1.1 crate | `sea-orm-1-paradedb` 0.3.0, same workspace |
+| PostgreSQL | 15, 16, 17, 18, 19 |
+| `pg_search` floor | `0.28.4` |
+| `pg_search` target | latest stable `0.28.x` at implementation time; currently `0.28.4`, with `0.28.5` JSON/`expand_dots` and scalar-subquery notes already in the docs |
+| CI image | `paradedb/paradedb:<target>-pg17` on PRs; `paradedb/paradedb:<target>-pg{15..19}` nightly |
+| MSRV | Rust `1.94.0`, Edition 2024 |
+| License | MIT |
 
-- **4-Module Facade — Clean namespace split in `src/index.ts`**  
-  drizzle-paradedb exports four top-level namespaces (`search`, `indexing`, `tokenizer`, `diagnostics`). SeaORM mirrors this layout plus a prelude for extension traits.
-- **Keyword Quoting — Quote reserved Postgres named args on every snippet function**  
-  In `drizzle-paradedb/src/sql.ts`, `namedArgs()` quotes `limit` and `offset` as SQL identifiers (`"limit" => $1`, `"offset" => $2`) because both are reserved Postgres keywords. Apply that quoting to `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`.
-- **Window Facets — Inline JSON literals in `OVER ()` and support `AggregateVisibility`**  
-  Standalone `pdb.agg($1)` binds a parameter. `pdb.agg('...') OVER ()` and `pdb.combine_agg(pdb.agg('...')) OVER ()` inline an escaped JSON literal, support `.filter(where) -> FILTER (WHERE ...) OVER ()`, and accept `AggregateVisibility` (`transaction` | `raw` | `threshold`). Visibility is an argument of `pdb.agg`. `pdb.combine_agg` takes the aggregate JSON. Every `pdb.agg` call in one query uses the same visibility. An omitted argument means `transaction`; mixing omitted and `raw` is a conflict.
-- **Index Options — Full `ParadedbIndexOptions` and `pdb.vector(dimensions)`**  
-  drizzle-paradedb exposes `search_tokenizer`, `layer_sizes`, `background_layer_sizes`, `mutable_segment_rows`, `training_sample_ratio`, `target_leaf_size`, `partition_by`, `target_segment_count`, and `quantization`. This crate also exposes `replication` and `vector_router_quantization` from the ParadeDB configuration reference. `quantization` is `0` (full-precision only) or an array of **1 to 3 layers**, each layer **1 to 4 bits**. Default is `[1,1]` for vectors of 64 or more dimensions. Native columns use `pdb.vector(N)`; existing pgvector columns keep `vector(N)` and the matching `vector_*_ops` class.
-- **Edge-Case Tests**  
-  Cover empty term arrays returning 0 rows, `CONCURRENTLY` outside transactions, `pdb.alias` multi-tokenizer fields, synonym `pdb.expand` subqueries, `more_like_this` on the unique key, and strict client-side rejection of invalid modifiers and tokenizer names.
-- **EXPLAIN helper**  
-  drizzle-paradedb 0.15.0 ships query-plan inspection. This crate ships `diagnostics::explain(db, statement)` so live tests and apps can assert `Custom Scan`, `TopKScanExecState`, and `Scores: true`.
+Raise `MIN_PG_SEARCH_VERSION` to `0.28.4`. Raise `TARGET_PG_SEARCH_VERSION` to the latest stable `0.28.x` whose image exists for PG 15–19. Pin that image digest in CI after the first successful pull. Track `0.29` pre-releases on a nightly optional job that is allowed to fail; keep the required matrix on the stable image.
 
-## 3. Crate Naming, Workspace & Version Strategy
+`pdb.create_paradedb_test_table()` default table name changed in 0.28.4 from `bm25_test_table` to `paradedb_test_table`. Live fixtures always pass `table_name` explicitly.
 
-### Crate Naming & Targets
+## 3. ParadeDB ORM Landscape
 
-- **Primary crate:** `sea-orm-paradedb` (repo: `sea-orm-paradedb`)
-- **Core SQL crate:** `sea-query-paradedb` (usable without SeaORM)
-- **Optional derive crate:** `sea-orm-paradedb-macros` (behind `macros` feature)
-- **Target SeaORM:** `sea-orm` 2.0.x (latest 2.0.4) and `sea-orm-migration` 2.0.x
-- **Target SeaQuery:** `sea-query` 1.0.x (latest 1.0.2; uses `Expr` + `ExprTrait`)
-- **Target ParadeDB:** PostgreSQL 15–19 · ParadeDB / `pg_search` 0.28.3 (floor 0.28.1)
-- **License:** MIT, matching ParadeDB ORMs
-- **MSRV:** **1.94.0** (SeaORM 2.0.4). Edition 2024 for every crate. Raise the MSRV only when a language feature in these crates actually requires it.
+| Repository | Package | Stack | Notes |
+| --- | --- | --- | --- |
+| drizzle-paradedb | `@paradedb/drizzle-paradedb` | TypeScript · Drizzle | search, indexing, tokenizer, diagnostics |
+| sqlalchemy-paradedb | `sqlalchemy-paradedb` | Python · SQLAlchemy 2 | search, indexing, tokenizer, vector, facets, diagnostics |
+| django-paradedb | `django-paradedb` | Python · Django | ParadeDB expressions, indexes, vector, diagnostics |
+| rails-paradedb | `rails-paradedb` | Ruby · Rails | `.search` / `.nearest`, `add_paradedb_index`, `api.json5` |
+| efcore-paradedb | `ParadeDB.EntityFrameworkCore` | C# · EF Core | `EF.Functions.*`, index helpers, diagnostics |
+| prisma-paradedb | WIP | TypeScript | starter only |
+| prisma/orm-extension-paradedb | `@prisma/orm-extension-paradedb` | Prisma ORM 8 | BM25 match/score helpers |
 
-`sea-orm` 2.0.4 declares MSRV 1.94.0 and `sea-query` 1.0.2 declares MSRV 1.88.0. CI compiles on 1.94 and stable.
+Official ParadeDB ORM packages use `<orm>-paradedb`, MIT, PostgreSQL 15+. This crate matches that naming and license. Parity uses two layers:
 
-### Dependency & Feature Design
+1. Vendor `rails-paradedb` `api.json5`. Recount operators, `pdb.*` functions, and types from the checked-in file on every parity run.
+2. Walk the ParadeDB SQL Function Reference plus JSON, vector, hybrid, join, Citus, and configuration pages. Every user-facing `pdb.*` name, cast, GUC, and index option has a public Rust symbol and a test.
 
-These crates select `runtime-tokio` and leave TLS to the application. Workspace `[workspace.dependencies]` lists `sqlx` without a TLS feature.
+`api.json5` omits many SQL names, including `pdb.empty`, `pdb.match`, `pdb.json_dynamic`, `pdb.schema`, `pdb.vector_dims`, `pdb.layer_sizes`, `pdb.storage_info`, `pdb.find_ctid`, and `pdb.merge_lock_garbage_collect`. Implement the full surface. Keep `api.json5` as the shared subset check.
 
-`sea-query-paradedb` depends on `sea-query` and stays free of `sqlx`, Tokio, and any async runtime.
+## 4. Lessons Adopted from Official ORMs
+
+- Four namespaces: `search`, `indexing`, `tokenizer`, `diagnostics`, plus `prelude`.
+- Quote reserved named args `"limit"` and `"offset"` on `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`.
+- Window facets inline escaped JSON in `OVER ()`. Standalone `pdb.agg($1::jsonb)` binds a parameter. Every `pdb.agg` in one query uses the same `AggregateVisibility`.
+- Full index `WITH (...)` options, including `search_tokenizer`, `quantization`, `vector_router_quantization`, and `replication`.
+- Native columns use `pdb.vector(N)`. Existing pgvector columns keep `vector(N)` and `vector_*_ops`.
+- Edge cases: empty term arrays return 0 rows; `CONCURRENTLY` runs outside transactions; `pdb.alias` multi-tokenizer fields; synonym `pdb.expand` subqueries; `more_like_this` on the unique key; strict rejection of invalid modifiers and tokenizer names.
+- `diagnostics::explain` asserts `Custom Scan`, `TopKScanExecState`, `Scores: true`, `ParadeDB Join Scan`, `ParadeDB Aggregate Scan`, and chunked `distinct_by`.
+
+## 5. Crate Naming, Workspace and Features
+
+- `sea-query-paradedb`: SQL AST, tokenizers, DDL, no async runtime, no `sqlx`.
+- `sea-orm-paradedb`: SeaORM 2.0 facade.
+- `sea-orm-paradedb-macros`: derive macros.
+- `sea-orm-1-paradedb`: SeaORM 1.1 / SeaQuery 0.32 facade over the same SQL crate where types allow, otherwise a dedicated 0.32 renderer.
 
 ```toml
 [workspace]
@@ -116,954 +156,426 @@ members = [
   "crates/sea-query-paradedb",
   "crates/sea-orm-paradedb",
   "crates/sea-orm-paradedb-macros",
-]
-default-members = [
-  "crates/sea-query-paradedb",
-  "crates/sea-orm-paradedb",
-  "crates/sea-orm-paradedb-macros",
+  "crates/sea-orm-1-paradedb",
 ]
 resolver = "3"
 
 [workspace.package]
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
-
-[workspace.dependencies]
-sea-query = { version = "1.0", default-features = false, features = [
-  "backend-postgres",
-  "postgres-array",
-  "postgres-range",
-  "with-json",
-] }
-sea-orm = { version = "2.0", default-features = false, features = [
-  "sqlx-postgres",
-  "runtime-tokio",
-  "with-json",
-  "postgres-array",
-] }
-sea-orm-migration = { version = "2.0", default-features = false, features = [
-  "sqlx-postgres",
-  "runtime-tokio",
-] }
-sqlx = { version = "0.9", default-features = false, features = [
-  "runtime-tokio",
-  "postgres",
-] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-
-# crates/sea-orm-paradedb/Cargo.toml
-[features]
-default = ["migration", "runtime"]
-runtime = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio"]
-migration = ["dep:sea-orm-migration"]
-vector = ["sea-query-paradedb/vector", "sea-orm/postgres-vector", "sea-query/postgres-vector"]
-macros = ["dep:sea-orm-paradedb-macros"]
 ```
 
-`sea-orm` with `default-features = false` needs an explicit runtime, `sqlx-postgres`, and `with-json`. `sqlx-postgres` already enables `postgres-array`. `sea-query` needs `with-json` for `pdb.agg`, `postgres-array` for term sets and snippets arrays, and `postgres-range` for `pdb.range` / `pdb.range_term`. The `vector` feature enables SeaORM/`sea-query` `postgres-vector` for pgvector columns and a native `pdb.vector(N)` type in `sea-query-paradedb`. Standalone apps enable a sqlx TLS feature themselves.
+`sea-orm-paradedb` default features become `["migration", "runtime", "vector", "macros"]`. Query-only apps still set `default-features = false` and enable `runtime`.
 
-Query-only apps can set `default-features = false` and enable `runtime`. Index DDL stays behind `migration`. Vector distances stay behind `vector`.
+Enable `sea-query` `postgres-range` in this phase. If `sea-query-sqlx` still cannot bind `Value::Range`, keep `BoundRange` as the bind path and add a native-range path behind a crate feature `native-range` that unit tests cover with `PostgresQueryBuilder`. When sqlx gains range binds, make native binds the default and keep `BoundRange` as a validated constructor.
 
-Publish order: `sea-query-paradedb`, then `sea-orm-paradedb-macros`, then `sea-orm-paradedb`. The macros crate publishes whenever the `macros` feature exists. Path dependencies that `cargo publish` keeps must carry a version:
+Publish order: `sea-query-paradedb`, `sea-orm-paradedb-macros`, `sea-orm-paradedb`, then `sea-orm-1-paradedb`. Path dependencies that survive packaging carry `version = "0.3.0"`.
 
-```toml
-sea-query-paradedb = { path = "../sea-query-paradedb", version = "0.1.0" }
-sea-orm-paradedb-macros = { path = "../sea-orm-paradedb-macros", version = "0.1.0", optional = true }
-```
+TLS stays with the application. These crates enable `runtime-tokio` and `sqlx-postgres` without choosing `tls-rustls` or `tls-native-tls`.
 
-> **INFO: Why split sea-query-paradedb from sea-orm-paradedb?**
->
-> Keeping all SQL AST builders, operators, tokenizers, and index DDL inside `sea-query-paradedb` with zero async runtime lets users of raw `sea-query` + `sqlx` adopt it immediately, makes unit snapshot tests sub-second with `PostgresQueryBuilder`, and keeps `sea-orm-paradedb` a thin facade over `Select<E>`, `ColumnTrait`, `SchemaManager`, and async `diagnostics`.
-
-## 4. Layered Architecture
+## 6. Layered Architecture
 
 ```mermaid
 flowchart LR
-  app["SeaORM app"]
-  nest["nest-rs-paradedb<br/>separate repo · companion plan"]
-  orm["sea-orm-paradedb<br/>ColumnExt · SelectExt · diagnostics · SchemaManagerExt"]
-  query["sea-query-paradedb<br/>ParadeDbExpr · search · tokenizer · ParadeDbIndex · Agg"]
-  pg["ParadeDB (PG 15–19)<br/>USING paradedb · pdb.* · pg_search 0.28.3"]
-  app -->|direct SeaORM| orm
-  nest -->|crates.io sea-orm-paradedb| orm
-  orm -->|builds Expr / DDL| query
-  query -->|SeaQuery 1.0 SQL| pg
+  app["SeaORM 2.0 app"]
+  app1["SeaORM 1.1 app"]
+  nest["nest-rs-paradedb companion"]
+  orm["sea-orm-paradedb"]
+  orm1["sea-orm-1-paradedb"]
+  query["sea-query-paradedb"]
+  pg["ParadeDB PG 15-19 pg_search 0.28.4+"]
+  app --> orm
+  app1 --> orm1
+  nest --> orm
+  orm --> query
+  orm1 --> query
+  query --> pg
 ```
 
 ```text
 sea-orm-paradedb/
-├── Cargo.toml                         # Workspace root (edition = "2024", core MSRV 1.94)
-├── rust-toolchain.toml                # channel = "1.94"
-├── README.md                          # Install, MSRV, TLS, examples
-├── CHANGELOG.md                       # Workspace summary; crates keep their own CHANGELOG.md
+├── Cargo.toml
+├── rust-toolchain.toml
+├── README.md
+├── CHANGELOG.md
 ├── release-plz.toml
-├── api.json5                          # Copied from rails-paradedb; 10 ops / 29 fns / 19 types
+├── api.json5
 ├── deny.toml
-├── examples/                          # Runnable mock_items search, facets, vector, hybrid
-├── .github/workflows/release-plz.yml
+├── examples/
+├── docs/sea-orm-paradedb-plan.md
 ├── crates/
-│   ├── sea-query-paradedb/            # Layer 1: pure SQL AST & DDL (zero async runtime, no sqlx)
-│   │   ├── CHANGELOG.md
+│   ├── sea-query-paradedb/
 │   │   └── src/
-│   │       ├── lib.rs                 # Re-exports: search, indexing, tokenizer, expr, hybrid
-│   │       ├── error.rs               # ValidationError for rejected builders
-│   │       ├── expr.rs                # ParadeDbExpr: ExprTrait (@@@, |||, &&&, ===, ###, ##, ##>, distances)
-│   │       ├── query.rs               # Typed pdb.query RHS wrapper
-│   │       ├── search.rs              # pdb.* query builders, modifiers, score, snippets, named_args, expand
-│   │       ├── proximity.rs           # ProximityExpr (##, ##>, prox_regex, prox_array, prox_not)
-│   │       ├── tokenizer.rs           # 13 tokenizers + token filters + k1/b/pnorms/record/alias
-│   │       ├── indexing.rs            # ParadeDbIndexCreateStatement + ALTER INDEX + REINDEX
-│   │       ├── agg.rs                 # Typed Agg DSL, AggregateVisibility, .filter(...).over(), combine_agg
-│   │       ├── vector.rs              # pdb.vector(N), distance ops, pgvector opclass switch
-│   │       ├── synonym.rs             # pdb.expand subquery + synonym table helpers
-│   │       ├── join.rs                # Join-pushdown helpers
-│   │       └── hybrid.rs              # Reciprocal rank fusion CTE builder
-│   ├── sea-orm-paradedb/              # Layer 2: SeaORM 2.0 integration (re-exports Layer 1)
-│   │   ├── CHANGELOG.md
+│   │       ├── lib.rs
+│   │       ├── error.rs
+│   │       ├── expr.rs
+│   │       ├── query.rs
+│   │       ├── search.rs
+│   │       ├── proximity.rs
+│   │       ├── tokenizer.rs
+│   │       ├── json.rs              # pdb.json_dynamic
+│   │       ├── indexing.rs
+│   │       ├── agg.rs
+│   │       ├── vector.rs
+│   │       ├── chunk.rs            # chunked / distinct_by search
+│   │       ├── synonym.rs
+│   │       ├── join.rs
+│   │       ├── hybrid.rs
+│   │       ├── page.rs             # keyset / search_after
+│   │       ├── guc.rs              # SET / RESET / SHOW builders
+│   │       ├── citus.rs
+│   │       ├── replication.rs
+│   │       ├── migrate_v1.rs
+│   │       └── diagnostics.rs
+│   ├── sea-orm-paradedb/
 │   │   └── src/
-│   │       ├── lib.rs                 # Facade: search, indexing, tokenizer, diagnostics, prelude
-│   │       ├── select_ext.rs          # ParadeDbSelectExt on sea_orm::Select<E>
-│   │       ├── column_ext.rs          # ParadeDbColumnExt on sea_orm::ColumnTrait
-│   │       ├── diagnostics.rs         # Async pdb.indexes / schema / verify / vector_* / explain helpers
-│   │       ├── migration.rs           # ParadeDbSchemaManagerExt; concurrent path is non-transactional
-│   │       └── error.rs               # ValidationError and DbErr wrappers
-│   └── sea-orm-paradedb-macros/       # Layer 3 (optional): #[derive(ParadeDbSearchResult)]
-│       └── CHANGELOG.md
+│   │       ├── lib.rs
+│   │       ├── select_ext.rs
+│   │       ├── column_ext.rs
+│   │       ├── entity_ext.rs
+│   │       ├── types.rs            # PdbVector, ColumnType helpers
+│   │       ├── facet.rs            # typed facet decode
+│   │       ├── diagnostics.rs
+│   │       ├── session.rs          # GUC, exact search, recall
+│   │       ├── migration.rs
+│   │       └── error.rs
+│   ├── sea-orm-paradedb-macros/
+│   │   └── src/lib.rs              # ParadeDbSearchResult, ParadeDbIndex, ParadeDbEntity
+│   └── sea-orm-1-paradedb/
 └── tests/
-    ├── snapshots/                     # Pure SQL snapshot tests via PostgresQueryBuilder
-    └── integration/                   # Live paradedb/paradedb:0.28.3-pg{15..19}
 ```
 
-## 5. Idiomatic Rust API Surface
+## 7. Behavior Changes Allowed in 0.3.0
 
-### Public Types Specified Before Coding
+These changes are required. They break 0.2.0 callers. 0.2.0 was never published.
 
-These types are part of the 0.1.0 / 0.2.0 public surface. Implement them with the phases that first need them.
+1. **Checked fetch is the default documented path.** `pdb_all_checked`, `pdb_into_model_checked`, `pdb_one_checked`, and `pdb_into_model_one_checked` stay. Add `ParadeDbEntityExt::find_checked()` that returns a select already wrapped for validation. README and rustdoc examples use the checked path only.
+2. **Score, snippet, facet, and vector Top-K helpers apply `LIMIT` themselves** when the caller passes the page size. `pdb_order_by_score_desc_with_tiebreak` gains a required `limit`. `pdb_limit` remains for queries that already have `ORDER BY`.
+3. **Default features include `vector` and `macros`.**
+4. **`pg_search` floor is `0.28.4`.** Live tests fail below the floor when `PARADEDB_REQUIRE_FLOOR=1`.
+5. **Hybrid RRF requires at least two branches and a `LIMIT`.** Named `.text()` / `.vector()` stay. Additional `.branch()` calls are first-class. Linear fusion ships beside RRF.
+6. **Facet helpers return typed `FacetResult` values** in addition to raw JSON. `pdb_agg_as` keeps the JSON projection. `pdb_facets` decodes.
+7. **`pdb.score` projections require an explicit `ScoreVisibility` argument:** `PrivateIndex` or `Omit`. Helpers refuse to project scores under `Omit`.
+8. **OFFSET on Top-K queries is capped** at a documented maximum (default 1000). Deep pages use keyset pagination.
+9. **Unfiltered ANN defaults to `UnfilteredAnnShape::PdbAll`** so aggregate and hybrid branches share one shape. `NoWhere` remains available and still rejects an existing `WHERE`.
+10. **Join helpers emit SeaORM `join` / `left_join` / `right_join` / `full_outer_join` plus `LIMIT` and pushdown validation** instead of leaving join SQL to the caller.
+11. **Partial-index builders return the `WHERE` predicate** so query helpers AND it automatically when the caller opts in with `.pdb_partial(index)`.
 
-| Type | Crate | Role |
-| --- | --- | --- |
-| `ValidationError` | both SQL and ORM crates | Rejected tokenizer, alias, `k1`/`b`, parse length, snippet/fuzzy, mixed visibility, quantization, `more_like_this` JSON field, score+vector `ORDER BY` |
-| `PdbQuery` | `sea-query-paradedb` | Typed RHS for `@@@`: builders, parser text, proximity clauses |
-| `ParseOptions` | `sea-query-paradedb` | `lenient` (default false), `conjunction_mode`, max query length 512 |
-| `ParadeDbSelectExt` | `sea-orm-paradedb` | Score order, distance order, snippet projection, opt-in `pdb.all()`, Top-K guards |
-| `ParadeDbSearchResult` | macros | Derive `FromQueryResult` fields for `score`, `snippet`, `snippets`, `distance` |
-| `JoinPushdown` | `sea-query-paradedb` | Records participating tables, indexed join keys, `LIMIT`, and score/distance order |
+## 8. Complete Public API
 
-Builders that can fail validation return `Result<_, ValidationError>`. Infallible column operators such as `pdb_match_any` stay infallible and bind the user string.
+### Operators and distances
 
-### Operators and Vector
+| SQL | Rust |
+| --- | --- |
+| `@@@` | `col.pdb_search(query)` / `Entity::pdb_search(query)` |
+| `\|\|\|` / `&&&` | `pdb_match_any` / `pdb_match_all` |
+| `===` | `pdb_term` / `pdb_term_set` |
+| `###` | `pdb_phrase` |
+| `##` / `##>` | `prox.within` / `within_ordered` |
+| `<->` / `<=>` / `<#>` | `l2_distance` / `cosine_distance` / `inner_product` |
 
-| SQL Operator | Semantics | Function / OpClass | Rust API |
-| --- | --- | --- | --- |
-| `@@@` | General ParadeDB predicate (parser, `pdb.all`, builders) | `pdb.parse(...)` / `pdb.all()` / `PdbQuery` | `col.pdb_search(query)` / `table.pdb_search(query)` |
-| `\|\|\|` | Tokenized text match, any token | `pdb.match_disjunction(...)` | `col.pdb_match_any(text)` |
-| `&&&` | Tokenized text match, all tokens | `pdb.match_conjunction(...)` | `col.pdb_match_all(text)` |
-| `===` | Exact finalized token or token set | `pdb.term(...)` / `pdb.term_set(...)` | `col.pdb_term(tok)` / `col.pdb_term_set(toks)` |
-| `###` | Ordered phrase match (optional `::pdb.slop`) | `pdb.phrase(...)` / `pdb.phrase_array(...)` | `col.pdb_phrase(text)` |
-| `##` / `##>` | Proximity clause (any order / in order) | `pdb.proximity(...)` / `proximity_in_order(...)` | `prox.within(n, rhs)` / `within_ordered(n, rhs)` |
-| `<->` / `<=>` / `<#>` | Vector L2, cosine, and inner-product distance | `pdb.vector_{l2,cosine,ip}_ops` or pgvector `vector_*_ops` | `col.l2_distance(v)` / `cosine_distance(v)` / `inner_product(v)` |
+`===` treats the right-hand string as a finalized token. Empty term arrays return 0 rows. `pdb.all()` and `pdb.parse()` accept a key column or the table name on the left of `@@@`.
 
-`===` treats the right-hand string as a finalized token. Default tokenizers lowercase, so search for `running`. Index exact original strings with the `literal` tokenizer. A `text[]` right-hand side is a term set. Numeric arrays are not valid `===` right-hand sides; numeric term sets use `pdb.term_set(ARRAY[...])` / `pdb_term_set`. Empty term arrays return 0 rows. `Contains` matches indexed ranges contained by the query range. `Within` matches indexed ranges that contain the query range.
+### Query builders
 
-`pdb.all()` and `pdb.parse()` accept either an indexed key column or the table name / alias on the left-hand side of `@@@`. Docs show `mock_items @@@ pdb.all()`. Examples in this plan use `id @@@ pdb.all()` because SeaORM queries already have the entity key. Both shapes are valid.
+Keep every existing builder: `all`, `empty`, `parse`, `parse_with_field`, `match`, `match_disjunction`, `match_conjunction`, `term`, `phrase`, `regex`, `regex_phrase`, `phrase_prefix`, `phrase_array`, `range`, `range_term`, `term_set`, `fuzzy_term`, `more_like_this`, `exists`, `expand_subquery`, proximity builders, and modifier casts `fuzzy` / `boost` / `const` / `slop` / `alias`.
 
-Vector `ORDER BY` requirements, otherwise ParadeDB falls back to a Postgres sort:
+Add:
 
-1. The query has a `LIMIT`.
-2. Distance is the first `ORDER BY` key, ascending, with `NULLS LAST`, on the indexed column itself.
-3. The distance operator matches the index opclass.
-4. The query vector is a literal, a bind parameter, or a scalar subquery that does not reference the outer query.
-5. Distance on a cast, `1 - distance`, descending distance, or `NULLS FIRST` is unsupported.
-6. Mixing `pdb.score()` into a vector `ORDER BY`, or selecting `pdb.score()` beside a vector sort, is unsupported. ParadeDB 0.28.3 falls back to a Postgres sort for that shape.
-7. Vector search allows up to four indexed tiebreakers after the distance.
-8. A distance predicate in `WHERE` is not pushed into the index. Take Top-K first, then filter `distance < threshold` in an outer query.
+- `search::multi_match(fields, text, MultiMatchOptions)` that emits a single `OR` of per-field predicates so Top-K stays on one query level.
+- `search::autocomplete(col, prefix, AutocompleteOptions)` using `edge_ngram` fields plus `pdb.phrase_prefix`.
+- `search::boolean()` with `must` / `should` / `must_not` that renders SQL `AND` / `OR` / `NOT` of ParadeDB predicates. ParadeDB lowers those to Tantivy boolean queries.
+- `search::tokenize_preview(text, tokenizer)` emitting `'text'::pdb.simple::text[]` for debugging.
+- `PdbQuery` combinators `and`, `or`, `not` for `@@@` right-hand sides that ParadeDB accepts as nested parser expressions.
 
-Unfiltered nearest neighbors have two documented shapes. [Querying Vectors](https://www.paradedb.com/docs/reference/vector/querying) shows `ORDER BY distance ASC NULLS LAST, id LIMIT k` with no `WHERE`. The [Operator Reference](https://www.paradedb.com/docs/reference/operators-and-functions) says vector search also contains a ParadeDB predicate such as `id @@@ pdb.all()`. Live `EXPLAIN` tests cover both shapes and record which one 0.28.3 accelerates. Hybrid RRF and scalar-only aggregate queries use `id @@@ pdb.all()`. Hybrid ranking uses reciprocal rank fusion.
+`pdb.parse` stays strict by default, binds the query text, and caps length at 512. `lenient => true` is opt-in.
 
-`pdb.alias` is a **column cast**, not a right-hand modifier. Index an extra tokenizer with `alias=description_simple`, then query `description::pdb.alias('description_simple') ||| $1`. Prefer leaving a `literal` tokenizer un-aliased so `ORDER BY`, `GROUP BY`, and aggregates can name the column directly. Alias names are quoted identifiers after an allowlist check (`[A-Za-z_][A-Za-z0-9_]*`).
+### Scoring, snippets, aggregates
 
-### `ParadeDbSelectExt`
+Keep `pdb.score`, `pdb.explain_score`, snippets, `pdb.agg`, window facets, and `pdb.combine_agg`.
 
-```rust
-pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
-    fn pdb_all(self, key: E::Column) -> Self;
-    fn pdb_order_by_score_desc(self, key: E::Column) -> Self;
-    fn pdb_order_by_distance(self, distance: Expr, tiebreak: E::Column) -> Result<Self, ValidationError>;
-    fn pdb_snippet(self, col: E::Column, opts: SnippetOptions) -> Result<Self, ValidationError>;
-    fn pdb_require_limit(self) -> Result<Self, ValidationError>;
-}
-```
+Add:
 
-- `pdb_all` is opt-in. Ordinary SeaORM `count` / `sum` / `group_by` keep their current SQL. Callers who want aggregate or Top-K pushdown add `.pdb_all(Entity::Id)`.
-- `pdb_order_by_score_desc` emits `ORDER BY pdb.score(key) DESC` and expects a following indexed tiebreaker.
-- `pdb_order_by_distance` emits ascending distance with `NULLS LAST`, then the tiebreaker. It rejects a query that already selects or orders by `pdb.score()`.
-- `pdb_snippet` requires a later `.limit(...)`. `pdb_require_limit` fails when a snippet, score Top-K, or vector Top-K query has no `LIMIT`.
-- Score and snippet helpers require a ParadeDB operator already present on the same table, or a preceding `.pdb_all(key)`.
+- `Agg::filters([(name, predicate), ...])` for the Elasticsearch `filters` bucket.
+- Typed decode structs: `TermsFacet`, `RangeFacet`, `HistogramFacet`, `DateHistogramFacet`, `MetricValue`, `StatsFacet`, `PercentilesFacet`, `CardinalityFacet`, `TopHitsFacet`, `FiltersFacet`.
+- `search::score_sum` / `score_weighted` already exist for joins; expose the same helpers on single-table multi-field queries.
+- Highlighting still rejects fuzzy queries and requires `LIMIT`.
 
-### Builders and Modifiers
+BM25 statistics cover every indexed row, including RLS-hidden rows and dead tuples until `VACUUM`. `ScoreVisibility::PrivateIndex` is required to project scores.
 
-| ParadeDB SQL | Purpose | Rust API (`sea_orm_paradedb::search`) |
-| --- | --- | --- |
-| `PdbQuery` | Typed right-hand side of `@@@`: builders, parser text, proximity clauses | `search::query(...)` / `PdbQuery` |
-| `pdb.all()` | Match every indexed row; required to push aggregates that have no other ParadeDB operator | `search::all()` |
-| `pdb.empty()` | Match no rows | `search::empty()` |
-| `pdb.parse(query, ...)` | Query-parser expression with `lenient` / `conjunction_mode` | `search::parse(q, ParseOptions)` |
-| `pdb.parse_with_field(...)` | Parse relative to the left-hand field | `search::parse_with_field(q, opts)` |
-| `pdb.match(...)` | Tokenized match with tokenizer, fuzzy, prefix, conjunction | `search::match_query(value, MatchOptions)` |
-| `pdb.match_disjunction(...)` / `pdb.match_conjunction(...)` | Function forms of `\|\|\|` and `&&&` | `search::match_disjunction(...)` / `search::match_conjunction(...)` |
-| `pdb.term(...)` | Function form of `===` | `search::term(value)` |
-| `pdb.phrase(...)` | Function form of `###` | `search::phrase(value, slop)` |
-| `pdb.regex` / `pdb.regex_phrase` | Regex token and regex phrase matching | `search::regex(pat)` / `search::regex_phrase(pats, opts)` |
-| `pdb.phrase_prefix(terms)` | Prefix-aware phrase autocomplete | `search::phrase_prefix(terms, max_expansion)` |
-| `pdb.phrase_array(terms)` | Pretokenized phrase match | `search::phrase_array(terms)` |
-| `pdb.range(range)` | Match values inside a Postgres range | `search::range(BoundRange)` / `search::range_bound(BoundRange)` |
-| `pdb.range_term(value)` | Range field contains a term | `search::range_term_value(value)` |
-| `pdb.range_term(range, rel)` | Range term with relation (`Intersects`, `Contains`, `Within`) | `search::range_term(BoundRange, RangeTermRelation)` |
-| `pdb.term_set(values)` | Match any value from an array | `search::term_set(values)` |
-| `pdb.fuzzy_term(...)` | Fuzzy exact-token query | `search::fuzzy_term(value, opts)` |
-| `id @@@ pdb.more_like_this(id \| json, ...)` | Document similarity. Left-hand side is the unique key column | `key.pdb_more_like_this_id(id, opts)` / `key.pdb_more_like_this_doc(doc, opts)` |
-| `pdb.exists()` | Field existence check | `search::exists()` |
-| `pdb.expand(query, rule)` | Synonym expansion; used as a subquery on the match/phrase/parser RHS | `search::expand_subquery(query, rule_column, table)` |
-| `::pdb.fuzzy` / `::pdb.boost` / `::pdb.const` / `::pdb.slop` | Typed casts on right-hand expressions | `.fuzzy(dist)` / `.boost(f32)` / `.const_score(f32)` / `.slop(u32)` |
-| `col::pdb.alias(name)` | Query an aliased indexed field | `search::alias(col, name)` |
+### Hybrid
 
-`pdb.parse` is Tantivy query syntax for untrusted user strings. Bind the query text. Default to strict parsing. Cap length at 512 characters. `lenient => true` is opt-in. Token-match helpers (`pdb_match_any`, `pdb_term`) stay the default for ordinary search boxes.
+Keep RRF with default `k = 60`. Fetch 100–200 candidates per branch for a top-10 result. Both branches share eligibility filters. The vector branch uses `id @@@ pdb.all()` when it has no other ParadeDB predicate.
 
-`more_like_this` SQL shape:
+Add:
 
-```sql
-WHERE id @@@ pdb.more_like_this(3)
-WHERE id @@@ pdb.more_like_this(3, ARRAY['description'])
-WHERE id @@@ pdb.more_like_this('{"description": "Sleek running shoes", "category": "footwear"}')
-WHERE id @@@ pdb.more_like_this(
-    3,
-    fields => ARRAY['description'],
-    min_term_frequency => 1,
-    min_doc_frequency => 1,
-    max_doc_frequency => 1000,
-    max_query_terms => 25,
-    min_word_length => 3,
-    max_word_length => 40,
-    stopwords => ARRAY['the', 'a']
-)
-```
+- `hybrid::linear()` with min-max or z-score normalization of BM25 and distance, then a weighted sum.
+- N-branch fusion: extra lexical fields, extra vector columns stored in sibling chunk tables, and a recency branch ordered by an indexed timestamp.
+- `EXPLAIN` on every branch requires `TopKScanExecState`.
 
-The left-hand side of `@@@` is a unique key field. If that field is not unique, ParadeDB uses the first matching document as the reference. JSON fields are ignored by default; naming a JSON field in `fields` errors. Default `max_query_terms` is 25. `MoreLikeThisOptions` exposes `fields`, `min_term_frequency`, `min_doc_frequency`, `max_doc_frequency`, `max_query_terms`, `min_word_length`, `max_word_length`, and `stopwords`.
+### Tokenizers and field options
 
-Synonym SQL shape:
+Keep all 13 tokenizers and every token filter. `literal` rejects token filters. `record=freq` or `record=basic` makes phrase and proximity queries error. Enable `columnar=true` on text or JSON fields used in joins, facets, aggregates, or Top-K text sorts. Enable `pnorms=true` on BM25 Top-K text fields.
 
-```sql
-CREATE TABLE shop_synonyms (id serial PRIMARY KEY, rule pdb.synonym_rule NOT NULL);
-INSERT INTO shop_synonyms (rule) VALUES
-    ('couch, sofa, divan'),
-    ('sneakers => running shoes');
--- Official quickstart index. A scored search table still needs a key field.
-CREATE INDEX shop_synonyms_idx ON shop_synonyms
-USING paradedb (rule);
--- Match the searched field tokenizer when description uses pdb.simple('stemmer=english'):
-CREATE INDEX shop_synonyms_en_idx ON shop_synonyms
-USING paradedb ((rule::pdb.simple('stemmer=english')));
+JSON keys with literal dots use `expand_dots=false` on `0.28.5+`. Search those keys with escaped dots in `pdb.parse`.
 
-WHERE description ||| (SELECT pdb.expand($1, rule) FROM shop_synonyms)
-```
+## 9. Indexing, JSON and Migrations
 
-`pdb.expand` takes the query string and the synonym-rule column. `synonym::create_table` / `synonym::create_index` emit that DDL. Rules use `pdb.synonym_rule` and Apache Solr syntax: comma lists are equivalence rules, `=>` is directed, multi-word terms match as phrases, and invalid syntax fails on `INSERT`. The synonym index must use the same tokenizer as the searched field; one table can hold one index per tokenizer. Supported query types are match conjunction, match disjunction, phrase, fuzzy, and the query parser. Tune `paradedb.synonyms_max_alternatives` (default 32) and `paradedb.synonyms_max_rules_per_key` (default 1024).
+`ParadeDbIndexCreateStatement` continues to render `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] ... USING paradedb (...) [WITH (...)] [WHERE ...]`, plus `DROP`, `ALTER INDEX ... SET`, `REINDEX`, and `REINDEX CONCURRENTLY`.
 
-Proximity builders: `pdb.prox_term`, `pdb.prox_regex`, `pdb.prox_array`, `pdb.prox_clause`, `pdb.prox_clause_in_order`, `pdb.prox_not`, `pdb.proximity`, `pdb.proximity_in_order`.
+Add:
 
-### Scoring, Snippets and Aggregations
+- `ParadeDbField::json_dynamic(column, JsonDynamicRules)` rendering `pdb.json_dynamic(...)`. Rules: `match_key`, `match_path`, typed matches `i64` / `u64` / `f64` / `bool` / `date` / tokenizer, `fallback_tokenizer` last, optional `alias`. First matching rule wins. Requires `pg_search` 0.28.4+.
+- `json_dynamic` live tests that add a new JSON key after index creation and query it without rebuild.
+- Composite-type DDL helper `indexing::create_composite_type` for 32+ columns.
+- Scalar-to-text alias helper: index `(customer_id::pdb.literal('alias=customer_id_text'))` beside `customer_id` so `pdb.agg` can bucket a numeric id.
+- `lower(col)` literal expression helper for case-insensitive Top-K.
+- Partial-index predicate object returned from the builder.
+- Zero-downtime rebuild orchestrator: create `*_v2` concurrently, poll `pg_stat_progress_create_index`, require `indisvalid` / `indisready` / `indislive`, drop the old index, drop leftover `INVALID` indexes after cancellation.
+- `ALTER EXTENSION pg_search UPDATE` helper and a version probe that reports floor, target, and feature gates (`json_dynamic`, `expand_dots`, scalar subquery in joins).
+- pgvector conversion migration: drop ParadeDB index, `ALTER COLUMN ... TYPE pdb.vector(N)`, recreate with `pdb.vector_*_ops`.
+- Synonym table helpers stay. One synonym index per tokenizer. Document `paradedb.synonyms_max_alternatives` and `paradedb.synonyms_max_rules_per_key`.
 
-| ParadeDB SQL | Purpose | Rust API |
-| --- | --- | --- |
-| `pdb.score(col)` | BM25 relevance score (`float4`) | `search::score(Entity::Id)` |
-| `pdb.explain_score(col)` | BM25 breakdown as `jsonb`; SELECT list only | `search::explain_score(Entity::Id)` |
-| `pdb.snippet(col, ...)` | Single best highlighted snippet; quote `"limit"` / `"offset"` | `search::snippet(col, SnippetOptions)` |
-| `pdb.snippets(col, ...)` | Snippet array; quote `"limit"` / `"offset"`; `sort_by` is `score` or `position` | `search::snippets(col, SnippetsOptions)` |
-| `pdb.snippet_positions(col)` | Byte offsets `[start, end)`; quote `"limit"` / `"offset"` | `search::snippet_positions(col, opts)` |
-| `pdb.agg(json, visibility?)` | Elasticsearch-compatible JSON aggregation | `search::agg(Agg::terms(...), visibility)` |
-| `pdb.agg(json) [FILTER (WHERE ...)] OVER ()` | Top-K + facet window; inlines JSON literal | `search::agg(spec).filter(cond).over()` |
-| `pdb.combine_agg(pdb.agg(json)) OVER ()` | Cross-group facet in `GROUP BY` queries (0.26.2+) | `search::combine_agg(agg).over()` |
+Concurrent migrations still set `use_transaction() = Some(false)`. Vector indexes that partition by a scalar still set and reset `paradedb.vector_allow_scalar_partition` on one pinned connection.
 
-Score and snippet functions require a ParadeDB operator on the same table. Highlighting is expensive: snippet queries require `LIMIT`. Highlighting is unsupported for fuzzy search; the snippet builder rejects that combination. `pdb.explain_score` is for query tuning; its JSON keys can change between releases. Bind `start_tag` and `end_tag` as parameters in the SQL crates. ParadeDB accepts arbitrary tags.
+Search indexes that call `pdb.score()` include a unique key column.
 
-**BM25 scores and row visibility.** ParadeDB computes BM25 statistics over every indexed row, including rows a row-level security policy or application Ability hides. A score returned to a restricted caller can depend on rows that caller cannot read. Return scores only when the index is private to that caller, keep restricted rows in a separate table and index, or omit scores from the response. Dead rows stay in those statistics until `VACUUM`.
+## 10. Search, Ranking, Facets and Hybrid
 
-ParadeDB also pushes native SQL aggregates into the index when the query contains a ParadeDB predicate and the aggregate fields are indexed: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `VARIANCE`, `BOOL_AND`, `BOOL_OR`, `ARRAY_AGG`, `STRING_AGG`, `GROUP BY`, `HAVING`, and per-aggregate `FILTER`. Scalar-only aggregate queries add `id @@@ pdb.all()` through the opt-in `.pdb_all(key)` helper. `SelectExt` keeps ordinary SeaORM aggregate methods unchanged until the caller asks for pushdown.
-
-Top-K rules:
+Top-K rules stay in force:
 
 1. The query has a `LIMIT`.
 2. A ParadeDB operator is present at the same query level as `ORDER BY ... LIMIT`.
-3. Every `ORDER BY` column is indexed. Text sort keys use the `literal` or `literal_normalized` tokenizer and a byte-ordered collation (`C` / `POSIX`, their `.UTF-8` variants, or the `builtin` provider on PostgreSQL 17+). Add `COLLATE "C"` when the database default is not byte-ordered.
-4. Indexed `lower(col)` is a supported text sort when `lower(col)` is indexed with `literal` or `literal_normalized`.
-5. A Postgres range column receives Top-K only as the **leading** `ORDER BY` key.
-6. Direct `ORDER BY` on a JSON subfield is unsupported. Project the value, index it with `pdb.alias`, and order by that expression.
-7. Score and distance sorts add an indexed tiebreaker such as `id`. Prefer an integer tiebreaker.
-8. Field Top-K currently pushes down at most **3** `ORDER BY` columns. Vector search allows distance plus up to **4** tiebreakers.
-9. Deep `OFFSET` with Top-K often becomes `LIMIT n+offset`. Cap offset in public search APIs. Search pages document offset because BM25 order is not the primary key.
+3. Every `ORDER BY` column is indexed and columnar. Text sorts use `literal` / `literal_normalized` and a byte-ordered collation. Helpers emit `COLLATE "C"` when asked.
+4. Indexed `lower(col)` is a supported text sort.
+5. A range column receives Top-K only as the leading `ORDER BY` key.
+6. JSON subfield sorts go through an aliased projected expression.
+7. Score and distance sorts add an indexed integer tiebreaker.
+8. Field Top-K pushes at most 3 `ORDER BY` columns. Vector search allows distance plus 4 tiebreakers.
+9. Deep `OFFSET` becomes keyset pagination.
 
-Facet rules:
+Add `page::SearchAfter` that takes the last row’s sort keys and emits a keyset predicate that keeps Top-K. Offset pagination remains for the first pages and is capped.
 
-- Window facets require `pdb.agg(...) OVER ()`.
-- Aggregate pushdown requires a ParadeDB predicate. Scalar-only filters add `id @@@ pdb.all()` through `.pdb_all(key)`.
-- `pdb.combine_agg` wraps `pdb.agg(...)`. Grouped `combine_agg` does not support `filter` JSON aggregates; use `value_count` on a non-null scalar field for a grouped total. `{"filter": "*"}` is the cheap row count.
-- Inline and escape JSON literals in `OVER ()` clauses. Bind JSON only for standalone `pdb.agg($1)`.
-- Every `pdb.agg` in one query uses the same `visibility`.
-- Terms, Top-K text sorts, and aggregates on text or JSON fields require the `literal` or `literal_normalized` tokenizer.
-- JSON keys used in `pdb.agg` need the JSON document indexed with `columnar=true` and field names such as `metadata.color`. A `metadata->>'color'` sub-path indexed with an alias is aggregated by that alias (`metadata_color`), not by `metadata.color`. `expand_dots` controls whether JSON sub-paths become dotted field names.
+Multi-field search uses `OR` in one query. Helpers refuse `UNION ALL` of per-field searches followed by an outer sort, because that shape loses Top-K.
 
-Typed `Agg` builders: `filter_all`, `terms`, `range`, `histogram`, `date_histogram`, `avg`, `sum`, `min`, `max`, `count`, `stats`, `percentiles`, `cardinality`, `top_hits`, nested sub-aggs, plus `Agg::raw(serde_json::Value)`.
+`CASE` ordering helpers emit one Top-K branch per discrete value and merge with `UNION ALL`, matching the ParadeDB Top-K docs.
 
-### Hybrid Search
+Facet rules stay: window facets use `OVER ()`; grouped facets use `pdb.combine_agg`; JSON `OVER ()` literals are inlined and escaped; `literal` / `literal_normalized` or columnar JSON is required for terms facets; `metadata.color` and aliased `metadata_color` stay distinct.
 
-Hybrid search fuses a BM25 Top-K branch and a vector Top-K branch with reciprocal rank fusion:
+## 11. Vector, Chunks and Recall
 
-```text
-weight / (k + rank)
+Keep L2, cosine, and inner-product distances, `NULLS LAST`, required `LIMIT`, score+vector rejection, and outer-query distance thresholds.
+
+Add:
+
+- SeaORM entity field type `PdbVector` with dimensions, `FromQueryResult`, and bind support. `ColumnTrait` distance methods accept `PdbVector` and `Vec<f32>`.
+- Scalar-subquery query vectors: `ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = $1)`. On `0.28.5+`, the same shape is valid in joins and chunked search. Live tests cover both the supported and unsupported server versions through the version probe.
+- `vector::exact(...)` that runs `SET LOCAL paradedb.enable_custom_scan = off` inside a transaction and returns brute-force neighbors.
+- `vector::recall_at_k(...)` that compares exact and indexed neighbor ids for a sample of query vectors and probe budgets.
+- Session helpers for `paradedb.vector_cluster_max_probe` and `paradedb.vector_adaptive_probing`.
+- `EXPLAIN (ANALYZE, VERBOSE)` parser for the `Vector Search` group: segments, clusters probed, stop reason, rows scored.
+- Chunked search: `chunk::nearest_documents(document_id, embedding, metric, limit)` emitting `GROUP BY document_id`, `MIN(distance)`, `WHERE document_id IS NOT NULL`, `ORDER BY distance, document_id LIMIT k`. Live `EXPLAIN` requires `ParadeDB Aggregate Scan` and `distinct_by=document_id`.
+- Index both `document_id` and `embedding` on the chunk table.
+
+Vector `ORDER BY` requirements stay: `LIMIT`, distance first, ascending, `NULLS LAST`, matching opclass, literal / bind / non-correlated subquery, no `pdb.score()` mix, at most four indexed tiebreakers, no distance predicate in `WHERE`.
+
+### halfvec, sparsevec, bit
+
+ParadeDB’s roadmap lists pgvector `halfvec`, `sparsevec`, and `bit` as unfinished, and current docs mark `ORDER BY embedding::halfvec(...)` as an unsupported vector-index shape. This phase still ships:
+
+- Rust types `PdbHalfVec`, `PdbSparseVec`, `PdbBitVec` with dimension checks and literal formatting.
+- DDL helpers that emit those column types.
+- Distance helpers that compile to the matching operators.
+- A runtime capability probe. When the server rejects the type or falls back to a Postgres sort, helpers return `ValidationError::UnsupportedVectorType` with the server version. Live tests assert the probe result on the pinned image.
+- When a later `0.28.x` image accepts these types inside `USING paradedb`, the same helpers start requiring Top-K pushdown. No second implementation pass.
+
+Native `pdb.vector(N)` and pgvector `vector(N)` remain the accelerated path on current servers.
+
+## 12. Joins, Pagination and Schema Shape
+
+Join pushdown requires a ParadeDB index on every participating table, a ParadeDB operator or vector `ORDER BY`, indexed join/filter/`ORDER BY` columns, columnar text/JSON, and `LIMIT` on row-returning joins. Supported types: inner, left, right, full, semi, anti, cross.
+
+Add SeaORM helpers:
+
+- `Entity::pdb_join(...)` for inner / left / right / full with `JoinPushdown` validation.
+- Existing `semi_in` / `semi_exists` / `anti_not_in` / `anti_not_exists`.
+- Score-ordered joins with `+`, `*`, positive constants, and `COALESCE(pdb.score(...), 0)` on outer joins.
+- Rank-join session helper `SET LOCAL paradedb.rank_join_min_rows = 0` for tests on small fixtures.
+- Partitioned-join setup: both indexes `partition_by` the equi-join keys.
+- Top-K then join: CTE that limits the search table first, then joins a table that has no ParadeDB index.
+- `LATERAL unnest` helper for indexed array columns.
+
+Schema-modeling helpers document and generate:
+
+- Normalized per-table indexes for `1:N` / `M:N`.
+- Array / JSONB columns for owned multi-values.
+- Materialized-view index helper for shapes outside join pushdown.
+
+External-index filters: helpers AND a ParadeDB predicate with a GiST `ltree` or geometric predicate so ParadeDB can combine a bitmap index scan. `OR` / `NOT` of external filters stay ordinary SQL; docs state that ParadeDB currently combines external indexes only under `AND`.
+
+Citus helpers:
+
+- `citus::create_distributed_table(table, distribution_column)`.
+- `citus::create_paradedb_index_after_distribute(...)`.
+- `EXPLAIN` assertion for `Citus Adaptive` plus per-shard `ParadeDB Base Scan`.
+- Docs: `shared_preload_libraries = 'citus,pg_search'`, composite primary keys that include the distribution column, and the Citus columnar-table limitation.
+
+PgDog: document connection routing. No custom pooler protocol in this crate. Provide a readiness query that works through a transaction pooler, and a warning that concurrent index builds need a session-mode connection.
+
+Logical replication helpers (PostgreSQL 17+ subscriber):
+
+- Publication / subscription DDL for selected tables.
+- Bootstrap wait: initial copy complete, then create ParadeDB indexes on the subscriber.
+- Schema-change checklist: apply DDL on publisher and subscriber; indexes are not replicated.
+- Monitoring queries for apply lag.
+
+## 13. Diagnostics, GUCs and Operations
+
+Keep every existing diagnostics helper, including `pdb.index_layer_info`.
+
+Add typed GUC helpers for every setting on the ParadeDB configuration page, grouped as:
+
+- Planner: `enable_custom_scan`, `enable_aggregate_custom_scan`, `enable_join_custom_scan`, `enable_rank_join`, `planner_warnings`, `enable_filter_pushdown`, `enable_segment_pruning`.
+- Top-K, aggregates, synonyms, vector, parallel / MPP, columnar exec, term-set pushdown, index maintenance.
+- `pdb.enable_connect_banner` on PostgreSQL 17+.
+
+Each helper emits `SET LOCAL`, `SET`, `RESET`, or `SHOW`. Tests set `paradedb.planner_warnings = error` so deprecated V1 SQL and failed pushdown fail the session.
+
+V1 migration helpers rewrite `USING bm25`, `paradedb.term`, `paradedb.score`, and deprecated `paradedb.*` maintenance functions to the `pdb` API. Snapshot tests cover the rewrite table from the official migrate-v1 page.
+
+Operations helpers:
+
+- `VACUUM` / `ANALYZE` after bulk deletes in score-sensitive tests.
+- Grant helpers for `pg_stat_scan_tables`, `pg_monitor`, and `MAINTAIN`.
+- Readiness probe: `pdb.version_info()` only.
+- Merge-lock garbage collect.
+- Index rebuild progress from a second connection.
+
+Self-hosted install notes stay: `pg_search` in `shared_preload_libraries`, then `CREATE EXTENSION pg_search`.
+
+## 14. Macros, Types and Result Mapping
+
+Keep `#[derive(ParadeDbSearchResult)]` with `score`, `explain_score`, `snippet`, `snippets`, `snippet_positions`, and `distance`.
+
+Add:
+
+- `#[paradedb(facet)]` and `#[paradedb(rrf_score)]`.
+- `#[derive(ParadeDbIndex)]` on a SeaORM entity that generates `ParadeDbIndex` DDL from field attributes: `key`, `tokenizer`, `literal`, `columnar`, `alias`, `json`, `json_dynamic`, `vector(metric, dimensions)`, `partition_by`, `partial`.
+- `#[derive(ParadeDbEntity)]` that implements `ParadeDbEntityExt` search defaults: key column, default text field, default vector field.
+- Compile-fail tests for invalid attribute combinations.
+
+`PdbVector` implements SeaORM `TryGetable` / `IntoActiveValue` equivalents used by 2.0. Dimension mismatches fail at bind or decode time.
+
+## 15. SeaORM 1.1 Compatibility Crate
+
+`sea-orm-1-paradedb` targets SeaORM 1.1 and SeaQuery 0.32. It exposes the same search, index, score, snippet, facet, vector, hybrid, and migration helpers using `SimpleExpr` instead of SeaQuery 1.0 `Expr`. Shared validation, tokenizers, and SQL string rendering live in `sea-query-paradedb` behind a `sea-query-0-32` feature that compiles the renderer without SeaQuery 1.0 types.
+
+This crate is part of the same 0.3.0 release. CI tests it on Rust 1.94 with a SeaORM 1.1 lockfile job.
+
+## 16. Testing, CI and Parity
+
+- **Tier 1:** `insta` snapshots for every operator, tokenizer, `json_dynamic` rule, aggregate, hybrid CTE, chunked search, keyset page, GUC statement, Citus DDL, V1 rewrite, and `CREATE INDEX USING paradedb`.
+- **Tier 2:** live tests on the pinned ParadeDB image. Seed with `CALL pdb.create_paradedb_test_table(...)`. Cover indexing, JSON dynamic keys, lexical search, autocomplete, synonyms, facets including `filters`, vector ANN, exact search, recall, chunked search, hybrid RRF and linear fusion, every join type, Citus when the extension is present, diagnostics, GUCs, concurrent rebuild, and partial-index fallback.
+- **Pushdown:** sequential-scan fallback fails the test. Top-K requires `TopKScanExecState`. Score queries require `Scores: true`. Chunked search requires `distinct_by`. Join queries require `ParadeDB Join Scan`.
+- **Parity:** `api.json5` plus the SQL function reference plus `pdb.json_dynamic` plus every configuration GUC.
+- **Edge cases:** empty term arrays, concurrent DDL, alias fields, invalid tokenizers, snippet quoting, fuzzy highlighting, missing `LIMIT`, parse length, mixed agg visibility, quantization layers, `more_like_this` JSON fields, JSON facet names, leftover `INVALID` indexes, OFFSET cap, keyset stability, `expand_dots=false`, score visibility refusal, halfvec capability probe.
+- **Quality gates:** `cargo fmt --check`, `clippy -D warnings`, `cargo test --doc`, `RUSTDOCFLAGS=-D warnings`, per-crate `cargo hack --feature-powerset --depth 2`, `cargo semver-checks` after 0.3.0 exists, `cargo deny`.
+- **PR CI:** PG 17, Rust 1.94 and stable, live ignored tests, examples.
+- **Nightly:** PG 15–19 × Rust 1.94/stable on the pinned digest. Optional 0.29 job may fail.
+- **Windows:** `cargo test --workspace --all-features` on `windows-latest` without a live ParadeDB service. Live tests stay on Linux CI and the existing local ParadeDB instance.
+
+Local live tests use the already running ParadeDB:
+
+```powershell
+$env:PARADEDB_TEST_URL='postgres://db:db@127.0.0.1:5432/sea_orm_paradedb_test'
+cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
 ```
 
-Default `k = 60`. Fetch 100–200 candidates per branch for a top-10 result. Both branches use the same eligibility filters. Each branch orders by its own key plus an indexed tiebreaker. The vector branch uses `id @@@ pdb.all()` when it has no other ParadeDB predicate. `hybrid::rrf(...)` emits the CTE/`RANK()` shape from the ParadeDB hybrid docs:
-
-```sql
-WITH text AS (
-    SELECT id, RANK() OVER (ORDER BY pdb.score(id) DESC, id) AS rank
-    FROM mock_items
-    WHERE description ||| $1
-    ORDER BY pdb.score(id) DESC, id
-    LIMIT 20
-),
-vector AS (
-    SELECT id, RANK() OVER (ORDER BY embedding <=> $2, id) AS rank
-    FROM mock_items
-    WHERE id @@@ pdb.all()
-    ORDER BY embedding <=> $2 ASC NULLS LAST, id
-    LIMIT 20
-),
-fused AS (
-    SELECT id, sum(weight) AS score
-    FROM (
-        SELECT id, 1.0 / (60 + rank) AS weight FROM text
-        UNION ALL
-        SELECT id, 0.7 / (60 + rank) AS weight FROM vector
-    ) u
-    GROUP BY id
-)
-SELECT m.id, m.description, f.score
-FROM fused f
-JOIN mock_items m USING (id)
-ORDER BY f.score DESC, m.id
-LIMIT 5;
-```
-
-`EXPLAIN` on each branch must show `TopKScanExecState`. Equal weights (`1.0` / `1.0`) are the starting point; tune `k` and weights against a labelled query set.
-
-### Joins
-
-Join pushdown applies when every participating table has a ParadeDB index, the query has a ParadeDB operator or vector `ORDER BY`, join/filter/`ORDER BY` columns are indexed (text and JSON fields must be `columnar`), and row-returning joins include `LIMIT`. Score-ordered joins may combine per-table `pdb.score(...)` with `+`, `*`, and positive constants. Live tests require `Custom Scan (ParadeDB Join Scan)`. A failed pushdown falls back to Postgres and emits a `paradedb.planner_warnings` warning.
-
-`JoinPushdown` helpers in 0.2.0:
-
-- `join::require_limit(select)` rejects a row-returning join with no `LIMIT`.
-- `join::score_sum(left_key, right_key)` emits `pdb.score(left) + pdb.score(right)`.
-- `join::score_weighted(key, weight)` emits `weight * pdb.score(key)` for a positive constant.
-- Outer-join score sums wrap unmatched sides in `COALESCE(pdb.score(...), 0)`.
-- Vector `ORDER BY` on a join stays ascending and uses tiebreakers from the same table as the vector column.
-
-### Tokenizers, Filters and Field Options
-
-Support all 13 tokenizers: `UnicodeWords`, `Simple`, `Icu`, `ChineseCompatible`, `Jieba`, `Lindera`, `Literal`, `LiteralNormalized`, `Ngram`, `EdgeNgram`, `RegexPattern`, `SourceCode`, `Whitespace`. The default text tokenizer is `unicode_words`.
-
-Token filters (every tokenizer except `literal`): `lowercase`, `stemmer`, `ascii_folding`, `stopwords`, `alphanumeric_only`, `token_length`, `trim`. `literal` rejects token filters. `literal_normalized` accepts them.
-
-Per-field options: `k1` in `0.0..=100.0` (default 1.2), `b` in `0.0..=1.0` (default 0.75), `pnorms` (default false; enable on BM25 Top-K text fields), `bitmap_postings` (default true), `record` (`position` | `freq` | `basic`), `columnar`, `alias`, `expand_dots`. Validate ngram / edge-ngram bounds. `record` defaults to `position`, except `literal` tokenizers, which default to `basic`. `record=freq` or `record=basic` makes phrase and proximity queries error. `columnar` defaults to false except for `literal` and `literal_normalized`. Enable `columnar=true` on text or JSON fields used in joins, facets, or aggregates.
-
-Index `text[]` / `varchar[]` columns as array fields. Index JSON/JSONB as a whole document or as `jsonb ->> key` sub-paths. Postgres allows 32 index columns; wider tables wrap extra fields in `ROW(...)::composite_type`.
-
-### Diagnostics
-
-| ParadeDB SQL | Purpose | Async Helper |
-| --- | --- | --- |
-| `pdb.indexes()` | List ParadeDB indexes | `diagnostics::indexes(db).await?` |
-| `pdb.schema(idx)` / `pdb.index_fields(idx)` | Field types and tokenizer settings | `diagnostics::schema(db, idx).await?` / `diagnostics::index_fields(...)` |
-| `pdb.index_segments(idx)` | Segment counts, docs, sizes | `diagnostics::index_segments(db, idx).await?` |
-| `pdb.index_info(idx)` | Per-segment visibility and size | `diagnostics::index_info(db, idx).await?` |
-| `pdb.index_created_at(idx)` / `pdb.index_created_by(idx)` | Creation time and `pg_search` version | `diagnostics::index_created_at(...)` / `diagnostics::index_created_by(...)` |
-| `pdb.version_info()` | Installed `pg_search` version | `diagnostics::version_info(&conn).await?` |
-| `pdb.verify_index(idx, ...)` | Integrity check for one index | `diagnostics::verify_index(db, idx, opts).await?` |
-| `pdb.verify_all_indexes(...)` | Integrity check across indexes | `diagnostics::verify_all_indexes(db, opts).await?` |
-| `pdb.synonym_expansion(synonym_idx, q)` | Debug synonym expansion | `diagnostics::synonym_expansion(db, synonym_idx, q).await?` |
-| `pdb.vector_info(idx, field)` | Per-segment vector stats | `diagnostics::vector_info(db, idx, field).await?` |
-| `pdb.vector_config(idx, field)` | Quantization the index builds with | `diagnostics::vector_config(db, idx, field).await?` |
-| `pdb.vector_clusters(idx, field)` | IVF cluster sizes | `diagnostics::vector_clusters(db, idx, field).await?` |
-| `pdb.vector_estimator_info(idx, field, queries?)` | Quantized distance estimator error | `diagnostics::vector_estimator_info(...)` |
-| `pdb.vector_dims(pdb.vector)` | Dimension count of a `pdb.vector` value | `diagnostics::vector_dims(...)` |
-| `pdb.merge_info` / `pdb.vacuum_info` | Merge and vacuum queues | `diagnostics::merge_info` / `vacuum_info` |
-| `pdb.layer_sizes` / `pdb.background_layer_sizes` / `pdb.combined_layer_sizes` | Merge layer thresholds | `diagnostics::layer_sizes` / `background_layer_sizes` / `combined_layer_sizes` |
-| `pdb.storage_info` / `pdb.page_info` / `pdb.find_ctid` | Low-level metadata pages and heap tuple lookup | `diagnostics::storage_info` / `page_info` / `find_ctid` |
-| `pdb.merge_lock_garbage_collect(idx)` | Clear stale merge-lock entries | `diagnostics::merge_lock_garbage_collect(db, idx).await?` |
-| `EXPLAIN` | Pushdown inspection | `diagnostics::explain(db, statement).await?` |
-
-Readiness probes call `pdb.version_info()`. `pdb.indexes()` and other metadata functions require `pg_stat_scan_tables` (inherited by `pg_monitor`). Ordinary app roles often lack that grant. `pdb.verify_index` is an operator integrity scan. `pdb.merge_lock_garbage_collect` requires table `MAINTAIN` on PostgreSQL 17+ (including `pg_maintain`) or table ownership on older versions. Related view: `pdb.index_layer_info`. Diagnostics helpers take `&impl ConnectionTrait`.
-
-### Implementation Rules
-
-- Mirror SeaQuery 1.0's `extension::postgres::PgExpr: ExprTrait` pattern: define `ParadeDbExpr: ExprTrait` for any `Expr` and blanket-implement `ParadeDbColumnExt` for all `sea_orm::ColumnTrait` types.
-- Bind user search strings, regexes, arrays, JSON documents, vectors, and snippet tags via SeaQuery `Expr::val(...)` (`$1`, `$2`). Tokenizer names, operator classes, `sort_by`, visibility, and validated numeric options (`k1`, `b`, `slop`, `distance`) render as SQL literals after allowlist checks. Alias names render as quoted identifiers after the identifier allowlist.
-- Escape JSON string literals used in window `pdb.agg('...')`.
-- Reject unknown tokenizer names and invalid `k1`/`b` in the SQL crates. Return `ValidationError`; do not panic on user input.
-- Quote `"limit"` and `"offset"` on `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`.
-- `more_like_this` helpers take the unique key column as the left-hand side of `@@@`.
-- Snippet builders reject fuzzy queries and queries that have no `LIMIT` once they are attached to a `Select`.
-- `.pdb_all(key)` is explicit. Helpers never rewrite an ordinary SeaORM aggregate behind the caller's back.
-
-## 6. SeaQuery 1.0 DDL Gap and Migration Builder
-
-> **WARNING: Critical finding from sea-query 1.0.2 source inspection**
->
-> `sea_query::IndexCreateStatement` supports `IndexType::Custom("paradedb")`, expression columns (`IndexColumn::Expr`), operator classes, `CONCURRENTLY`, `IF NOT EXISTS`, and `WHERE` partial filters. Postgres rendering in `src/backend/postgres/index.rs` has no `WITH (...)` storage-parameter clause. ParadeDB `WITH (partition_by = '...', target_segment_count = 16, search_tokenizer = '...', quantization = ...)` needs a dedicated builder.
-
-- **DDL Builder — `ParadeDbIndexCreateStatement` in `sea-query-paradedb`**  
-  Renders `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON table USING paradedb (fields...) [WITH (...)] [WHERE ...]`, quoting identifiers through `PostgresQueryBuilder`. Also emit `DROP INDEX [CONCURRENTLY] [IF EXISTS]`, `ALTER INDEX ... SET (...)`, `REINDEX INDEX`, and `REINDEX INDEX CONCURRENTLY`.
-- **Extension bootstrap**  
-  The first ParadeDB migration emits `CREATE EXTENSION IF NOT EXISTS pg_search`. Self-hosted installs also need `pg_search` in `shared_preload_libraries` before that statement succeeds. See [Operations Notes](#10-operations-notes).
-- **Key field**  
-  Search indexes that call `pdb.score()` include a unique key column, typically the primary key, matching ParadeDB create-index examples. Synonym indexes follow the official synonym DDL and may be `USING paradedb (rule)` or a tokenizer cast of `rule`.
-- **Field Types — `ParadeDbField`, `VectorField`, JSON, arrays, expressions, composites**  
-  Plain columns, tokenizer casts (`(col::pdb.simple('stemmer=english'))`), JSON documents (`(metadata::pdb.unicode_words('columnar=true'))`), JSON sub-paths (`((meta->>'color')::pdb.ngram(2, 3))` for search, or a columnar literal projection for facets), `text[]` arrays, aliased extra tokenizers, `lower(col)` literal expressions, `ROW(...)::composite` for 32+ columns, and vector opclasses (`embedding pdb.vector_cosine_ops` or pgvector `vector_cosine_ops`).
-- **`WITH (...)` options**  
-  Search: `partition_by`, `target_segment_count`, `search_tokenizer`, `training_sample_ratio`, `target_leaf_size`, `quantization` (`0` or 1–3 layers of 1–4 bits), `vector_router_quantization`, `replication` (`1` or `2`). Write: `layer_sizes`, `background_layer_sizes`, `mutable_segment_rows`.
-- **Vector index constraints**  
-  One vector column per ParadeDB index. Dimensions are required (`pdb.vector(N)`, 1 to 16,000). An index with a vector field partitions by that field unless `partition_by = ''`. Any other `partition_by` needs `SET paradedb.vector_allow_scalar_partition = on` at build time. Recall holds for queries that filter to one partition and drops for queries that span partitions.
-- **Partial indexes**  
-  ParadeDB uses a partial index only when the query repeats the same `WHERE` predicate. Builders that create `WHERE deleted_at IS NULL` also expose that predicate so query helpers can AND it in.
-- **Covering index**  
-  A ParadeDB index stores every indexed column. Adding, removing, or retokenizing a field requires a rebuild. Use the concurrent v2 path below.
-- **Migration Trait — `ParadeDbSchemaManagerExt`**  
-  `manager.create_paradedb_index(idx).await?` and `manager.drop_paradedb_index(name, if_exists).await?` run a `DbBackend::Postgres` statement. `create_paradedb_index_concurrently` and `reindex_concurrently` require a connection outside a transaction. SeaORM 2.0.4 migrations wrap `up()` in a transaction by default. A concurrent migration sets `fn use_transaction(&self) -> Option<bool> { Some(false) }`, keeps the session open for the whole build, and still refuses `CONCURRENTLY` when the connection is inside a transaction. Operator helpers remain available for builds that run outside the migrator. Import `SchemaManager`, `MigrationTrait`, `DbErr`, and `Expr` from `sea_orm_migration::prelude`.
-- **Zero-downtime schema change**  
-  Build `search_idx_v2` concurrently, confirm `pg_index.indisvalid`, `indisready`, and `indislive` are all true, then drop the old index. Track progress with `pg_stat_progress_create_index`. If `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` is cancelled, drop the leftover `INVALID` index before retrying.
-- **SeaORM 1.x**  
-  SeaORM 1.1 depends on sea-query 0.32 (`SimpleExpr`). Main targets SeaORM 2.0 / SeaQuery 1.0. Maintain a 0.x backport only if downstream demand requires SeaORM 1.1.
-
-## 7. Reference Rust Examples
-
-### Migration and Index
-
-```rust
-use sea_orm_migration::prelude::*;
-use sea_orm_paradedb::indexing::{ParadeDbField, ParadeDbIndex, VectorField, VectorMetric};
-use sea_orm_paradedb::migration::ParadeDbSchemaManagerExt;
-use sea_orm_paradedb::tokenizer::{LiteralOptions, SimpleOptions, Tokenizer, UnicodeWordsOptions};
-
-#[async_trait::async_trait]
-impl MigrationTrait for Migration {
-    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared("CREATE EXTENSION IF NOT EXISTS pg_search")
-            .await?;
-
-        let idx = ParadeDbIndex::create("search_idx")
-            .on(MockItems::Table)
-            .if_not_exists()
-            .key(MockItems::Id)
-            .field(
-                ParadeDbField::col(MockItems::Description).with_tokenizer(
-                    Tokenizer::simple(
-                        SimpleOptions::default()
-                            .stemmer("english")
-                            .k1(0.9)
-                            .b(0.3)
-                            .pnorms(true),
-                    ),
-                ),
-            )
-            .field(
-                ParadeDbField::col(MockItems::Description).with_tokenizer(
-                    Tokenizer::simple(SimpleOptions::default().alias("description_simple")),
-                ),
-            )
-            .field(
-                ParadeDbField::col(MockItems::Category).with_tokenizer(
-                    Tokenizer::literal(LiteralOptions::default()),
-                ),
-            )
-            .field(ParadeDbField::col(MockItems::Rating))
-            .field(
-                ParadeDbField::col(MockItems::Metadata).with_tokenizer(
-                    Tokenizer::unicode_words(UnicodeWordsOptions::default().columnar(true)),
-                ),
-            )
-            .field(
-                ParadeDbField::json_text(MockItems::Metadata, "color")
-                    .with_tokenizer(Tokenizer::ngram(2, 3)),
-            )
-            .field(
-                ParadeDbField::json_text(MockItems::Metadata, "color")
-                    .with_tokenizer(
-                        Tokenizer::literal(LiteralOptions::default().alias("metadata_color")),
-                    ),
-            )
-            .vector(VectorField::col(MockItems::Embedding, VectorMetric::Cosine))
-            .target_segment_count(16);
-
-        // Vector indexes partition by the vector field unless partition_by is ''.
-        // Tenant/rating partition_by on a vector index needs
-        // SET paradedb.vector_allow_scalar_partition = on at build time.
-        manager.create_paradedb_index(idx).await
-    }
-
-    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager.drop_paradedb_index("search_idx", true).await
-    }
-}
-```
-
-`description` enables `pnorms=true` because the BM25 example orders by score. `category` uses `literal` so `pdb_term` and `Agg::terms("category")` see a finalized token. `metadata` is indexed as a columnar JSON document so `Agg::terms("metadata.color")` can read `metadata.color`. JSON `color` is also indexed twice as a sub-path: ngram for search, aliased literal `metadata_color` for a sub-path facet. `SchemaManager` comes from `sea_orm_migration::prelude`.
-
-A concurrent rebuild migration adds:
-
-```rust
-fn use_transaction(&self) -> Option<bool> {
-    Some(false)
-}
-```
-
-and calls `manager.create_paradedb_index_concurrently(idx_v2).await?`.
-
-### BM25 and Snippet
-
-```rust
-use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
-};
-use sea_orm_paradedb::prelude::*;
-use sea_orm_paradedb::search::{self, SnippetOptions};
-
-#[derive(Debug, FromQueryResult)]
-pub struct SearchHit {
-    pub id: i32,
-    pub description: String,
-    pub rating: i32,
-    pub score: f32,
-    pub snippet: Option<String>,
-}
-
-pub async fn search_items(
-    db: &DatabaseConnection,
-    term: &str,
-    min_rating: i32,
-) -> Result<Vec<SearchHit>, sea_orm::DbErr> {
-    let score_expr = search::score(mock_items::Column::Id);
-    let snippet_expr = search::snippet(
-        mock_items::Column::Description,
-        SnippetOptions::default()
-            .start_tag("<mark>")
-            .end_tag("</mark>")
-            .max_num_chars(120),
-    )?;
-
-    mock_items::Entity::find()
-        .select_only()
-        .column(mock_items::Column::Id)
-        .column(mock_items::Column::Description)
-        .column(mock_items::Column::Rating)
-        .expr_as(score_expr.clone(), "score")
-        .expr_as(snippet_expr, "snippet")
-        .filter(
-            mock_items::Column::Description
-                .pdb_match_any(term)
-                .and(mock_items::Column::Rating.gte(min_rating)),
-        )
-        .order_by_desc(score_expr)
-        .order_by_asc(mock_items::Column::Id)
-        .limit(10)
-        .into_model::<SearchHit>()
-        .all(db)
-        .await
-}
-```
-
-Return `score` only when the caller may see corpus statistics for every indexed row. Tenant-restricted APIs omit the field.
-
-### Faceted Window Agg
-
-```rust
-use sea_orm::{
-    DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
-};
-use sea_orm_paradedb::prelude::*;
-use sea_orm_paradedb::search::{self, Agg, AggregateVisibility};
-use serde_json::Value;
-
-#[derive(Debug, FromQueryResult)]
-pub struct FacetedHit {
-    pub id: i32,
-    pub description: String,
-    pub rating: i32,
-    pub total_count: Value,
-    pub category_facets: Value,
-    pub color_facets: Value,
-}
-
-pub async fn top_k_with_facets(
-    db: &DatabaseConnection,
-    category: &str,
-) -> Result<Vec<FacetedHit>, sea_orm::DbErr> {
-    let visibility = AggregateVisibility::Transaction;
-    let count_facet = search::agg(Agg::filter_all(), visibility).over();
-    let terms_facet = search::agg(Agg::terms("category").size(10), visibility).over();
-    let color_facet = search::agg(Agg::terms("metadata.color").size(10), visibility).over();
-
-    mock_items::Entity::find()
-        .select_only()
-        .column(mock_items::Column::Id)
-        .column(mock_items::Column::Description)
-        .column(mock_items::Column::Rating)
-        .expr_as(count_facet, "total_count")
-        .expr_as(terms_facet, "category_facets")
-        .expr_as(color_facet, "color_facets")
-        .filter(mock_items::Column::Category.pdb_term(category))
-        .order_by_desc(mock_items::Column::Rating)
-        .order_by_asc(mock_items::Column::Id)
-        .limit(10)
-        .into_model::<FacetedHit>()
-        .all(db)
-        .await
-}
-```
-
-`metadata.color` matches the columnar JSON document field. A facet over the aliased sub-path uses `metadata_color`.
-
-### Filtered Vector ANN
-
-```rust
-use sea_orm::{
-    sea_query::NullOrdering, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect,
-};
-use sea_orm_paradedb::prelude::*;
-
-#[derive(Debug, FromQueryResult)]
-pub struct VectorHit {
-    pub id: i32,
-    pub description: String,
-    pub distance: f64,
-}
-
-pub async fn filtered_vector_search(
-    db: &DatabaseConnection,
-    query_vec: Vec<f32>,
-    category: &str,
-) -> Result<Vec<VectorHit>, sea_orm::DbErr> {
-    let dist = mock_items::Column::Embedding.cosine_distance(query_vec);
-
-    mock_items::Entity::find()
-        .select_only()
-        .column(mock_items::Column::Id)
-        .column(mock_items::Column::Description)
-        .expr_as(dist.clone(), "distance")
-        .filter(mock_items::Column::Category.pdb_term(category))
-        .order_by_with_nulls(dist, sea_orm::Order::Asc, NullOrdering::Last)
-        .order_by_asc(mock_items::Column::Id)
-        .limit(10)
-        .into_model::<VectorHit>()
-        .all(db)
-        .await
-}
-```
-
-Unfiltered nearest neighbors have two shapes. Shape A omits `WHERE` and still `ORDER BY distance ASC NULLS LAST, id LIMIT k`. Shape B adds `id @@@ pdb.all()`. Live `EXPLAIN` tests run both and record which one 0.28.3 accelerates. Use `.pdb_all(id)` on the vector branch of hybrid RRF, and on aggregate queries that otherwise have only scalar filters. Keep distance thresholds in an outer query after Top-K.
-
-### More Like This
-
-```rust
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use sea_orm_paradedb::prelude::*;
-use sea_orm_paradedb::search::MoreLikeThisOptions;
-
-let cond = mock_items::Column::Id.pdb_more_like_this_id(
-    3,
-    MoreLikeThisOptions::default().fields(["description"]),
-);
-
-let _ = mock_items::Entity::find()
-    .filter(cond)
-    .order_by_asc(mock_items::Column::Id);
-```
-
-The predicate is `id @@@ pdb.more_like_this(...)`. JSON field names in `fields` are rejected before SQL is rendered.
-
-### Synonym Match
-
-```rust
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryTrait};
-use sea_orm_paradedb::prelude::*;
-use sea_orm_paradedb::search;
-
-// SELECT pdb.expand($1, "rule") FROM "shop_synonyms"
-let expanded = search::expand_subquery(term, shop_synonyms::Column::Rule, shop_synonyms::Entity)?;
-let cond = mock_items::Column::Description.pdb_match_any(expanded);
-
-let _ = mock_items::Entity::find().filter(cond);
-```
-
-`search::expand_subquery` returns a `PdbQuery` wrapping the SeaQuery subquery and rejects an empty query string. Pass it to `pdb_match_any`, `pdb_phrase`, or `pdb_search`. It does not call `.from()` on the expand builder.
-
-### Hybrid Reciprocal Rank Fusion
-
-```rust
-use sea_orm_paradedb::hybrid::{self, RrfBranch};
-use sea_orm_paradedb::search;
-
-let fused = hybrid::rrf()
-    .k(60)
-    .text(
-        RrfBranch::bm25()
-            .match_any(mock_items::Column::Description, term)
-            .tiebreak(mock_items::Column::Id)
-            .limit(100)
-            .weight(1.0),
-    )
-    .vector(
-        RrfBranch::cosine(mock_items::Column::Embedding, query_vec)
-            .filter(mock_items::Column::Id.pdb_search(search::all()))
-            .tiebreak(mock_items::Column::Id)
-            .limit(100)
-            .weight(0.7),
-    )
-    .limit(10);
-```
-
-Both branches share eligibility filters. The vector branch uses `id @@@ pdb.all()` when it has no other ParadeDB predicate. Each branch orders by its own key plus `id`.
-
-### Opt-in Aggregate Pushdown
-
-```rust
-use sea_orm::{EntityTrait, PaginatorTrait, QueryFilter};
-use sea_orm_paradedb::prelude::*;
-
-let count = mock_items::Entity::find()
-    .filter(mock_items::Column::Rating.gte(4))
-    .pdb_all(mock_items::Column::Id)
-    .count(db)
-    .await?;
-```
-
-Without `.pdb_all(...)`, SeaORM emits ordinary `COUNT(*)` SQL.
-
-## 8. Testing, CI and Parity Governance
-
-### Verification Strategy
-
-- **Tier 1 — SQL Snapshot Tests** (`insta` + `PostgresQueryBuilder`): exact SQL and bound `$1..$n` vectors for every operator, modifier, tokenizer, proximity tree, `pdb.agg` window, synonym subquery, `more_like_this` key predicate, hybrid CTE, and `CREATE INDEX USING paradedb` statement.
-- **Tier 2 — Live ParadeDB Integration Tests**: `paradedb/paradedb:0.28.3-pg17` via `testcontainers-modules` locally and GitHub Actions service containers in CI. Setup runs `CREATE EXTENSION IF NOT EXISTS pg_search` and seeds `mock_items` with `CALL pdb.create_paradedb_test_table(table_name => 'mock_items', schema_name => 'public')`. Mirror drizzle-paradedb `mock_items` across indexing, query, facets, vector, hybrid, synonyms, joins, and diagnostics.
-- **Pushdown assertions**: live tests run `diagnostics::explain` and require `Custom Scan (ParadeDB Base Scan)` or `ParadeDB Join Scan`. Top-K queries require `TopKScanExecState`. Score queries require `Scores: true`. A sequential-scan fallback fails the test. Partial-index tests that omit the repeated `WHERE` predicate must fail that same sequential-scan assertion. Unfiltered ANN tests `EXPLAIN` both the no-`WHERE` shape and the `id @@@ pdb.all()` shape. Score+vector `ORDER BY` tests require the builder rejection and, if SQL is forced, a Postgres sort fallback.
-- **Parity Check**: vendor `api.json5` and assert every operator, `pdb.*` function, and tokenizer constant has a public symbol and an integration test. A second check walks the ParadeDB SQL function reference and fails when a user-facing `pdb.*` name has no public symbol. That walk includes `pdb.vector_dims`, `pdb.layer_sizes`, `pdb.background_layer_sizes`, `pdb.combined_layer_sizes`, `pdb.storage_info`, `pdb.page_info`, `pdb.find_ctid`, `pdb.merge_lock_garbage_collect`, `pdb.explain_score`, `pdb.expand`, and `pdb.synonym_expansion`.
-- **Edge cases**: empty term arrays, `CONCURRENTLY` outside transactions, `use_transaction() = Some(false)` concurrent migrations, `pdb.alias` fields, invalid tokenizer names, snippet `"limit"` / `"offset"` quoting, fuzzy highlighting rejection, snippet queries without `LIMIT`, parse length cap, strict parse default, partial-index predicate repetition, vector/score `ORDER BY` rejection, mixed `pdb.agg` visibility, `quantization` layer validation, `more_like_this` JSON field rejection, JSON facet field names (`metadata.color` vs `metadata_color`), and leftover `INVALID` concurrent indexes.
-- **Quality gates**: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --doc`, `cargo hack --feature-powerset --depth 2` **per crate**, `cargo semver-checks`, `cargo deny`. Feature powerset stays per crate and caps depth so `vector` × `macros` × `migration` × `runtime` does not explode. MSRV job compiles on Rust 1.94. CI runs `cargo test --workspace`.
-- **Docs**: README covers install, MSRV, TLS policy, BM25 visibility, and a `mock_items` search. Each crate CHANGELOG starts at 0.1.0. `examples/` ships runnable search, facet, vector, and hybrid programs.
-- **Publish dry-run**: pull requests run `cargo publish --dry-run --locked -p sea-query-paradedb`, then the macros crate, then `sea-orm-paradedb`.
-
-### GitHub Actions
-
-Pull requests run PostgreSQL 17 on Rust 1.94 (core) and stable. Nightly CI runs the full matrix. After the first successful pull of `paradedb/paradedb:0.28.3-pg17`, record the image digest in the workflow and pin nightly jobs to that digest.
-
-```yaml
-strategy:
-  fail-fast: false
-  matrix:
-    postgres-version: ["15", "16", "17", "18", "19"]
-    rust-version: ["1.94", "stable"]
-services:
-  paradedb:
-    image: paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }}
-    env:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: postgres
-    ports: ["5432:5432"]
-    options: >-
-      --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
-      --health-interval 10s --health-timeout 5s --health-retries 12
-```
-
-## 9. Companion Boundary
-
-This repository publishes `sea-query-paradedb`, `sea-orm-paradedb-macros`, and `sea-orm-paradedb`. NestRS 7.0.16 integration lives in the companion plan [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md). That companion depends on the crates.io versions of these crates. This workspace keeps MSRV 1.94 and leaves TLS to the application. NestRS 1.100 and `tls-rustls-aws-lc-rs` belong to the companion repository.
-
-Score and snippet helpers ship in 0.1.0. The companion starts after `sea-orm-paradedb` 0.2.0 is published, because Path B needs facets, vector distances, and hybrid RRF from this crate.
-
-## 10. Operations Notes
-
-- **Self-hosted install:** add `pg_search` to `shared_preload_libraries` in `postgresql.conf`, restart Postgres, then run `CREATE EXTENSION pg_search`. Official Docker images already load the extension. Prebuilt packages expect the latest PostgreSQL minor release in each major series.
-- **VACUUM:** BM25 scores can include dead rows until `VACUUM` (or autovacuum) cleans the table. Score-sensitive tests run `VACUUM` after bulk deletes.
-- **Grants:** metadata functions such as `pdb.indexes()` need `pg_stat_scan_tables`, inherited by `pg_monitor`. `pdb.verify_index` is an operator integrity scan. `pdb.merge_lock_garbage_collect` needs table `MAINTAIN` on PostgreSQL 17+ or table ownership on older versions.
-- **Readiness:** application probes call `pdb.version_info()`. Metadata listings and verify scans stay off the unauthenticated probe path.
-- **Score visibility:** BM25 statistics cover every indexed row. Restricted roles receive scores only from a private index, or they receive no scores.
-- **Concurrent builds:** keep the session open for `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY`. PgBouncer idle timeouts can cancel the build. Drop leftover `INVALID` indexes after a cancelled concurrent rebuild.
-- **Covering index:** adding or removing a field requires a rebuild. Prefer `search_idx_v2` concurrent create, validity check, then drop of the old index.
-- **Progress:** `pg_stat_progress_create_index` reports `phase`, `blocks_done`, and `blocks_total` from a second session.
-
-## 11. Phased Implementation Roadmap
-
-The full surface is larger than a five-week 0.1.0. 0.1.0 ships tokenizers, index DDL, lexical search, modifiers, proximity, synonyms, score, snippets, and diagnostics. Aggregates, vector, hybrid RRF, and joins follow in 0.2.0. The NestRS companion starts after 0.2.0 is on crates.io.
-
-1. **Phase 1 — Workspace, Tokenizer and Index DDL (Weeks 1–2)**  
-   Scaffold the workspace at MSRV 1.94, vendor `api.json5`, implement `ValidationError`, all 13 tokenizers, token filters, and field options (`k1`, `b`, `pnorms`, `record`, `bitmap_postings`, `alias`, `columnar`, `expand_dots`), `ParadeDbIndexCreateStatement` (`USING paradedb`, JSON document and sub-path fields, arrays, expressions, composites, `VectorField`, full `WITH (...)` options including `replication`, `quantization` layer validation, and `vector_router_quantization`, partial `WHERE`), `ALTER INDEX` / `REINDEX`, synonym table DDL (`pdb.synonym_rule` plus a matching tokenizer index), `CREATE EXTENSION IF NOT EXISTS pg_search`, and `ParadeDbSchemaManagerExt` including the non-transactional concurrent helper and `use_transaction() = Some(false)` migrations. Snapshot tests plus live PG 17 tests.
-2. **Phase 2 — Lexical Search, Modifiers, Proximity and Synonyms (Weeks 3–4)**  
-   Implement `PdbQuery`, `ParadeDbExpr`, and `ParadeDbColumnExt` for `@@@`, `|||`, `&&&`, `===`, `###`, `##`, `##>`, query builders (`all`, `empty`, `parse`, `parse_with_field`, `match`, `match_disjunction`, `match_conjunction`, `term`, `phrase`, `regex`, `regex_phrase`, `phrase_prefix`, `phrase_array`, `range`, `range_term` value and relation forms, `term_set`, `fuzzy_term`, `more_like_this` on the unique key with full options, `exists`, `expand_subquery`), RHS modifiers (`fuzzy`, `boost`, `const`, `slop`), the `pdb.alias` column cast, parse length cap, and the synonym `pdb.expand` subquery.
-3. **Phase 3 — Scoring, Snippets and Diagnostics (Weeks 5–6)**  
-   Add `pdb.score`, `pdb.explain_score`, snippets with quoted `"limit"` / `"offset"` on `pdb.snippet`, `pdb.snippets`, and `pdb.snippet_positions`, snippet `LIMIT` enforcement, `ParadeDbSelectExt` score helpers, `diagnostics::explain`, and the full diagnostics set (`indexes`, `schema`, `index_fields`, `index_segments`, `index_info`, `index_created_at`, `index_created_by`, `verify_index`, `verify_all_indexes`, `synonym_expansion`, `vector_info`/`config`/`clusters`/`estimator_info`/`dims`, `merge_info`, `vacuum_info`, `layer_sizes`, `background_layer_sizes`, `combined_layer_sizes`, `storage_info`, `page_info`, `find_ctid`, `merge_lock_garbage_collect`, `version_info`). Reject fuzzy highlighting at the builder. Document BM25 score visibility.
-4. **Phase 4 — Docs, Parity Audit and 0.1.0 Release (Week 7)**  
-   `EXPLAIN` pushdown tests, PR CI on PG 17, nightly PG 15–19 CI, rustdoc examples, README, per-crate CHANGELOG, `examples/`, dual parity (`api.json5` plus the SQL function reference), and a **manual** first crates.io publish of `sea-query-paradedb`, then `sea-orm-paradedb-macros`, then `sea-orm-paradedb` 0.1.0. Enable release-plz and trusted publishing only after those three names exist.
-5. **Phase 5 — Aggregates, Vector, Hybrid Search and Joins (Weeks 8–10) → 0.2.0**  
-   Add typed `Agg`, shared `AggregateVisibility`, window facets, `pdb.combine_agg(pdb.agg(...)) OVER ()`, opt-in native aggregate pushdown (`.pdb_all(key)`), vector distances with `NULLS LAST`, both unfiltered ANN shapes, outer-query distance thresholds, Top-K tiebreakers, reciprocal rank fusion, and `JoinPushdown` helpers. Reject score+vector `ORDER BY` combinations at the builder. Publish 0.2.0 after the same parity and CI gates. Manual publish is unnecessary after 0.1.0 exists.
-6. **Phase 6 — Hardening (Week 11)**  
-   Feature-powerset CI, `cargo semver-checks` from 0.1.0 onward, operator notes for `VACUUM`, grants, concurrent rebuild leftovers, partial-index sequential-scan tests, image-digest pins, and trusted publishing for later release-plz runs.
-
-## 12. Publishing with release-plz
-
-This repository is the published project. After the crate names exist, release-plz opens the release PR, bumps versions from conventional commits, updates changelogs, tags, creates the GitHub release, and runs `cargo publish` in dependency order.
-
-### Publish-ready crate metadata
-
-Each published crate carries crates.io metadata before the first release:
-
-```toml
-[package]
-description = "ParadeDB search for SeaORM 2.0"
-license = "MIT"
-repository = "https://github.com/YOUR_ORG/sea-orm-paradedb"
-documentation = "https://docs.rs/sea-orm-paradedb"
-readme = "README.md"
-keywords = ["paradedb", "seaorm", "seaquery", "search", "postgres"]
-categories = ["database"]
-rust-version = "1.94"
-publish = true
-```
-
-Use the matching crate name in `documentation`. Keep `YOUR_ORG` in sync with the GitHub repository.
-
-### crates.io rules
-
-- First publish of each crate name is manual. crates.io trusted publishing starts after each crate name exists. After 0.1.0 exists, later releases use trusted publishing.
-- Every path dependency that remains after packaging needs a version. `sea-orm-paradedb` depends on versioned `sea-query-paradedb` and optional versioned `sea-orm-paradedb-macros`.
-- `cargo publish` verifies the package. Keep `publish_no_verify = false`.
-- Workspace crates share one version line: 0.1.0, then 0.2.0. A breaking public API change bumps the minor version while the crates are still 0.x.
-- Conventional commits: `feat`, `fix`, `docs`, `chore`, `refactor`. Breaking changes use `feat!:` or a `BREAKING CHANGE:` footer.
-- Git tags use `{{ package }}-v{{ version }}`, for example `sea-orm-paradedb-v0.1.0`.
-
-### `release-plz.toml`
-
-Each package changelog lives next to that crate's `Cargo.toml`. `changelog_path` is relative to the package directory.
-
-```toml
-[workspace]
-changelog_update = true
-dependencies_update = false
-git_release_enable = true
-git_tag_enable = true
-git_tag_name = "{{ package }}-v{{ version }}"
-publish = true
-publish_timeout = "15m"
-release_always = false
-semver_check = true
-semver_check_features = [[], ["default"], ["runtime", "migration", "vector", "macros"]]
-
-[[package]]
-name = "sea-query-paradedb"
-changelog_path = "CHANGELOG.md"
-
-[[package]]
-name = "sea-orm-paradedb-macros"
-changelog_path = "CHANGELOG.md"
-
-[[package]]
-name = "sea-orm-paradedb"
-changelog_path = "CHANGELOG.md"
-changelog_include = ["sea-query-paradedb", "sea-orm-paradedb-macros"]
-```
-
-`release_always = false` publishes only after the release PR merges. `dependencies_update = false` keeps dependency bumps in ordinary PRs, where CI can test them.
-
-### `.github/workflows/release-plz.yml`
-
-```yaml
-name: Release-plz
-
-on:
-  push:
-    branches: [main]
-
-jobs:
-  release-plz-release:
-    name: Release-plz release
-    runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'YOUR_ORG' }}
-    permissions:
-      contents: write
-      pull-requests: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5.149
-        with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  release-plz-pr:
-    name: Release-plz PR
-    runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'YOUR_ORG' }}
-    permissions:
-      contents: write
-      pull-requests: write
-    concurrency:
-      group: release-plz-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5.149
-        with:
-          command: release-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-Replace `YOUR_ORG` with the GitHub owner. Enable "Allow GitHub Actions to create and approve pull requests". After the first manual publish, configure crates.io trusted publishing for all three crate names and keep `CARGO_REGISTRY_TOKEN` out of the workflow. Until trusted publishing is set, the release job may use `CARGO_REGISTRY_TOKEN` with `publish-new` and `publish-update` scopes.
-
-### First release checklist
-
-1. Fill crates.io metadata, README, and per-crate CHANGELOG for all three crates.
-2. Reserve the three crate names with a manual 0.1.0 publish, in order: `sea-query-paradedb`, `sea-orm-paradedb-macros`, `sea-orm-paradedb`.
-3. Confirm docs.rs builds for each crate.
-4. Turn on trusted publishing.
-5. Let release-plz own 0.1.1 and later.
-6. Publish 0.2.0 before starting [`nest-rs-paradedb-plan.md`](nest-rs-paradedb-plan.md).
-
-## 13. Out of Scope
-
-These ParadeDB surfaces stay out of 0.1.0 and 0.2.0:
-
-- Chunked vector search that ranks a document by its nearest chunk
-- Citus / PgDog sharding helpers
-- `halfvec`, `sparsevec`, and `bit` vector types
-- ParadeDB 0.29 pre-release SQL, tracked on a separate branch after 0.28.3 CI is green
-- SeaORM 1.1 backport, unless downstream demand requires it
+Create or reuse `sea_orm_paradedb_test`. Enable `pg_search` there. Keep application data in `db`.
+
+## 17. Documentation and Examples
+
+README covers install, MSRV, TLS, BM25 visibility, checked fetch, `mock_items` search, facets, vector, hybrid, chunked search, and the SeaORM 1.1 crate.
+
+Runnable examples:
+
+- `mock_items_search`
+- `facets_vector_hybrid`
+- `lexical_search`
+- `scoring_snippets_diagnostics`
+- `chunked_search`
+- `autocomplete`
+- `rebuild_index`
+- `citus_search` (runs when Citus is installed; otherwise prints SQL)
+- `sea-orm-1` search example
+
+Each public module keeps a compiling rustdoc example. CHANGELOG entries start at 0.3.0 for the public release and retain the internal 0.1.0 / 0.2.0 history.
+
+## 18. Publishing
+
+The crates are unpublished. First publish is manual, in order:
+
+1. `sea-query-paradedb` 0.3.0
+2. `sea-orm-paradedb-macros` 0.3.0
+3. `sea-orm-paradedb` 0.3.0
+4. `sea-orm-1-paradedb` 0.3.0
+
+Each crate carries crates.io metadata, README, LICENSE, and CHANGELOG. Path dependencies keep versions. `cargo publish --dry-run --locked` runs on PRs once names exist.
+
+After the names exist, enable crates.io trusted publishing, keep `CARGO_REGISTRY_TOKEN` out of the workflow, and let release-plz own 0.3.1 and later. Tags use `{{ package }}-v{{ version }}`. Conventional commits: `feat`, `fix`, `docs`, `chore`, `refactor`. Breaking changes use `feat!:`.
+
+`release-plz.toml` adds the SeaORM 1.1 package. `semver_check_features` includes the new default set `["runtime", "migration", "vector", "macros"]`.
+
+## 19. Companion Boundary
+
+This repository publishes the four crates above. NestRS integration lives in the companion plan `nest-rs-paradedb-plan.md` and starts after `sea-orm-paradedb` 0.3.0 is on crates.io. NestRS 1.100 and its TLS stack stay in that companion repository. This workspace keeps MSRV 1.94 and leaves TLS to the application.
+
+## 20. Single Implementation Phase
+
+All remaining work lands in one phase and ships as 0.3.0. Implement in this order so later items can use earlier APIs. Do not cut a release between items.
+
+1. **Baseline and version bump.** Set workspace version `0.3.0`. Raise `pg_search` floor to `0.28.4` and target to the latest stable `0.28.x` image. Pin CI digests. Switch live fixtures to explicit `pdb.create_paradedb_test_table` names. Enable default `vector` and `macros`.
+2. **Behavior and fetch path.** Checked fetch as the documented default, helper-applied `LIMIT`, `ScoreVisibility`, OFFSET cap, unfiltered ANN default `PdbAll`, partial-index predicate reuse.
+3. **JSON and indexing.** `pdb.json_dynamic`, `expand_dots=false` query escaping, composite types, scalar text aliases, `lower(col)`, rebuild orchestrator, progress polling, `ALTER EXTENSION` update, pgvector-to-`pdb.vector` conversion.
+4. **Types and macros.** `PdbVector` SeaORM mapping, `ParadeDbIndex` and `ParadeDbEntity` derives, facet / RRF result attributes, compile-fail tests.
+5. **Search UX.** Multi-field `OR` search, boolean combinators, autocomplete, tokenize preview, keyset pagination, `CASE` Top-K merge, Top-K-then-join CTE.
+6. **Facets.** Typed `Agg::filters`, typed facet decode, `pdb_facets` SeaORM helper.
+7. **Vector completeness.** Scalar-subquery vectors, exact search, recall measurement, probe-budget session helpers, `EXPLAIN ANALYZE` vector parser, chunked `distinct_by` search, halfvec / sparsevec / bit types with capability probe.
+8. **Hybrid.** Linear fusion, N-branch RRF, extra recency branch, shared filters, EXPLAIN on every branch.
+9. **Joins and distribution.** SeaORM join helpers for every join type, rank-join test GUC, partitioned joins, `LATERAL unnest`, external-index `AND` helpers, Citus helpers, PgDog session notes, logical-replication DDL and lag queries.
+10. **Session, GUCs, V1 rewrite, operations.** Full GUC helper set, `planner_warnings = error` in tests, V1 SQL rewrite, grants, `VACUUM`, readiness, merge-lock GC.
+11. **Ranges.** Enable `postgres-range` rendering; native binds when sqlx allows; keep validated `BoundRange`.
+12. **SeaORM 1.1 crate.** `sea-orm-1-paradedb` with the same public search and migration surface.
+13. **Parity, docs, examples, CI.** Dual parity including `json_dynamic` and GUCs, Windows unit-test job, nightly matrix on the new image, README, rustdoc, examples, CHANGELOG.
+14. **Publish 0.3.0.** Manual first publish of all four crates, docs.rs check, trusted publishing, release-plz for later patches.
+
+Breaking API cleanup happens inside these items. Snapshot tests update in the same change as the behavior change.
+
+## 21. Completion Checklist
+
+The phase is complete only when every item below is true:
+
+- [ ] Workspace version is `0.3.0` and `pg_search` floor/target match section 2.
+- [ ] `pdb.json_dynamic` builds, snapshots, and live-queries a key added after index creation.
+- [ ] `PdbVector` round-trips through a SeaORM entity on `pdb.vector(N)`.
+- [ ] `#[derive(ParadeDbIndex)]` emits the same SQL as the handwritten `mock_items` index.
+- [ ] Multi-field search, autocomplete, boolean combinators, and keyset pagination have snapshot and live tests.
+- [ ] Typed facets decode terms, ranges, histograms, metrics, and `filters`.
+- [ ] Chunked search `EXPLAIN` shows `distinct_by`.
+- [ ] Exact search and `recall_at_k` run against the live instance.
+- [ ] Linear fusion and N-branch RRF keep Top-K on every branch.
+- [ ] Every join type has a SeaORM helper and a live `ParadeDB Join Scan` assertion.
+- [ ] GUC helpers cover the configuration reference; tests run with `planner_warnings = error`.
+- [ ] Citus helpers snapshot; live Citus tests run when the extension is installed and skip with a recorded reason otherwise.
+- [ ] Logical-replication helpers emit publication, subscription, bootstrap, and lag SQL.
+- [ ] halfvec / sparsevec / bit helpers exist and the capability probe matches the live server.
+- [ ] `sea-orm-1-paradedb` compiles and its search example runs.
+- [ ] Dual parity reports zero missing symbols.
+- [ ] PR CI, nightly matrix, Windows unit tests, fmt, clippy, rustdoc, deny, and publish dry-run pass.
+- [ ] README and examples match the 0.3.0 API.
+- [ ] The four crates are ready for the manual 0.3.0 publish described in section 18.
 
 ## Verified Sources
 
@@ -1073,8 +585,6 @@ These ParadeDB surfaces stay out of 0.1.0 and 0.2.0:
 - [ParadeDB Django Integration](https://github.com/paradedb/django-paradedb)
 - [ParadeDB Rails Integration and api.json5](https://github.com/paradedb/rails-paradedb)
 - [ParadeDB EF Core Integration](https://github.com/paradedb/efcore-paradedb)
-- [ParadeDB.EntityFrameworkCore on NuGet](https://www.nuget.org/packages/ParadeDB.EntityFrameworkCore)
-- [Prisma ParadeDB extension](https://github.com/prisma/orm-extension-paradedb)
 - [ParadeDB Operator and Function Reference](https://www.paradedb.com/docs/reference/operators-and-functions)
 - [ParadeDB SQL Function Reference](https://www.paradedb.com/docs/reference/sql-functions)
 - [ParadeDB Create Index Reference](https://www.paradedb.com/docs/reference/indexing/create-index)
@@ -1083,24 +593,26 @@ These ParadeDB surfaces stay out of 0.1.0 and 0.2.0:
 - [ParadeDB Partial Indexes](https://www.paradedb.com/docs/reference/indexing/indexing-partial)
 - [ParadeDB Configuration Reference](https://www.paradedb.com/docs/reference/configuration)
 - [ParadeDB Top K Sorting](https://www.paradedb.com/docs/reference/filtering-and-sorting/top-k)
+- [ParadeDB External Indexes](https://www.paradedb.com/docs/reference/filtering-and-sorting/filtering/external-indexes)
 - [ParadeDB Querying Vectors](https://www.paradedb.com/docs/reference/vector/querying)
+- [ParadeDB Chunked Vector Search](https://www.paradedb.com/docs/reference/vector/chunked-search)
+- [ParadeDB Vector Tuning](https://www.paradedb.com/docs/reference/vector/tuning)
 - [ParadeDB Highlighting](https://www.paradedb.com/docs/reference/full-text/highlight)
 - [ParadeDB More Like This](https://www.paradedb.com/docs/reference/full-text/more-like-this)
 - [ParadeDB BM25 Scoring](https://www.paradedb.com/docs/reference/full-text/score)
 - [ParadeDB Query Parser](https://www.paradedb.com/docs/reference/full-text/query-parser)
-- [ParadeDB All Query](https://www.paradedb.com/docs/reference/full-text/all)
 - [ParadeDB Aggregates](https://www.paradedb.com/docs/reference/aggregates/overview)
-- [ParadeDB Aggregate Limitations](https://www.paradedb.com/docs/reference/aggregates/limitations)
+- [ParadeDB Filters Aggregation](https://www.paradedb.com/docs/reference/aggregates/bucket/filters)
 - [ParadeDB Hybrid Search / RRF](https://www.paradedb.com/docs/reference/hybrid/rrf)
-- [ParadeDB Synonyms](https://www.paradedb.com/docs/reference/full-text/synonyms/getting-started)
 - [ParadeDB Joins](https://www.paradedb.com/docs/reference/joins/overview)
+- [ParadeDB Citus](https://www.paradedb.com/docs/reference/sharding/citus)
 - [ParadeDB Reindexing](https://www.paradedb.com/docs/operate/index-maintenance/reindexing)
-- [ParadeDB Self-Hosted Install](https://www.paradedb.com/docs/operate/deploy/self-hosted/extension)
+- [ParadeDB Logical Replication](https://www.paradedb.com/docs/operate/deploy/logical-replication/getting-started)
+- [ParadeDB V1 Migration](https://www.paradedb.com/docs/operate/deploy/migrate-v1)
+- [ParadeDB 0.28.4 Changelog](https://www.paradedb.com/docs/project/changelog/0.28.4)
+- [ParadeDB Schema Modeling](https://www.paradedb.com/docs/start/schema-modeling)
 - [ParadeDB Limitations](https://www.paradedb.com/docs/concepts/limitations)
 - [SeaORM 2.0.4 on crates.io](https://crates.io/crates/sea-orm)
 - [SeaQuery 1.0.2 on crates.io](https://crates.io/crates/sea-query)
-- [SeaQuery 1.0.2 Postgres index renderer](https://github.com/SeaQL/sea-query/blob/1.0.2/src/backend/postgres/index.rs)
 - [sea-orm-migration 2.0.4 prelude](https://docs.rs/sea-orm-migration/2.0.4/sea_orm_migration/prelude/)
 - [release-plz configuration](https://release-plz.dev/docs/config)
-- [release-plz GitHub quickstart](https://release-plz.dev/docs/github/quickstart)
-- [nest-rs-paradedb companion plan](nest-rs-paradedb-plan.md)
