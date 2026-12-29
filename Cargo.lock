@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "sea-orm-paradedb"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "insta",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "sea-orm-paradedb-macros"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "sea-query-paradedb"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "insta",
  "json5",

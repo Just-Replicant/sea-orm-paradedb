@@ -12,7 +12,7 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -23,8 +23,8 @@ categories = ["database"]
 [workspace.dependencies]
 # Note: `postgres-range` is omitted because `sea-query-sqlx` 0.9.1 does not yet
 # handle `sea_query::Value::Range` / `ArrayType::Range` in its match arms.
-sea-query-paradedb = { path = "crates/sea-query-paradedb", version = "0.2.1" }
-sea-orm-paradedb-macros = { path = "crates/sea-orm-paradedb-macros", version = "0.2.1" }
+sea-query-paradedb = { path = "crates/sea-query-paradedb", version = "0.2.2" }
+sea-orm-paradedb-macros = { path = "crates/sea-orm-paradedb-macros", version = "0.2.2" }
 sea-query = { version = "1", default-features = false, features = [
   "backend-postgres",
   "postgres-array",
