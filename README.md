@@ -1,27 +1,28 @@
 # sea-orm-paradedb
 
-ParadeDB (`pg_search` 0.28.1+, targeting 0.28.3) integration for SeaORM 2.0 and SeaQuery 1.0.
+ParadeDB (`pg_search` 0.28.4+, targeting 0.28.4) integration for SeaORM 2.0 and SeaQuery 1.0.
 
-This workspace publishes three crates:
+This workspace publishes four crates:
 
 | Crate | Role |
 | --- | --- |
 | [`sea-query-paradedb`](crates/sea-query-paradedb) | Zero-async SQL AST, tokenizers, index/synonym DDL, scoring, snippets, and diagnostics for SeaQuery 1.0 |
 | [`sea-orm-paradedb`](crates/sea-orm-paradedb) | SeaORM 2.0 facade, `ParadeDbColumnExt`, `ParadeDbSelectExt`, async diagnostics, and migration helpers |
-| [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | `#[derive(ParadeDbSearchResult)]` for score and snippet result mapping |
+| [`sea-orm-paradedb-macros`](crates/sea-orm-paradedb-macros) | `#[derive(ParadeDbSearchResult)]`, `#[derive(ParadeDbIndex)]`, and `#[derive(ParadeDbEntity)]` |
+| [`sea-orm-1-paradedb`](crates/sea-orm-1-paradedb) | SeaORM 1.1 / SeaQuery 0.32 compatibility bridge |
 
 ## Requirements & MSRV
 
 - **MSRV**: Rust `1.94` (Edition 2024)
 - **PostgreSQL**: 15, 16, 17, 18, or 19
-- **ParadeDB**: `pg_search` `0.28.1+` (tested against `paradedb/paradedb:0.28.3-pg17` on PRs and PG 15–19 nightly)
+- **ParadeDB**: `pg_search` `0.28.4+` (tested against `paradedb/paradedb:0.28.4-pg17` on PRs and PG 15–19 nightly)
 
 ## Installation
 
 ```toml
 [dependencies]
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-sea-orm-paradedb = { version = "0.2", features = ["macros"] }
+sea-orm-paradedb = { version = "0.3", features = ["macros"] }
 ```
 
 ### Feature flags (`sea-orm-paradedb`)

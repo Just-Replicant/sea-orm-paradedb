@@ -1,0 +1,38 @@
+[package]
+name = "sea-orm-1-paradedb"
+description = "ParadeDB search, tokenizers, and index migrations for SeaORM 1.1 and SeaQuery 0.32"
+documentation = "https://docs.rs/sea-orm-1-paradedb"
+readme = "README.md"
+publish = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["migration", "runtime-tokio"]
+runtime = ["runtime-tokio"]
+runtime-tokio = [
+  "sea-orm/sqlx-postgres",
+  "sea-orm/runtime-tokio",
+  "sea-orm-migration?/sqlx-postgres",
+  "sea-orm-migration?/runtime-tokio",
+]
+migration = ["dep:sea-orm-migration", "runtime-tokio"]
+
+[dependencies]
+sea-query-paradedb = { path = "../sea-query-paradedb", version = "0.3.0", default-features = false, features = ["sea-query-0-32"] }
+sea-query = { version = "0.32", default-features = false, features = ["backend-postgres", "postgres-array", "with-json"] }
+sea-orm = { version = "1.1", default-features = false, features = ["with-json", "postgres-array"] }
+sea-orm-migration = { version = "1.1", default-features = false, optional = true }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+sea-orm = { version = "1.1", default-features = false, features = ["mock", "with-json", "postgres-array"] }

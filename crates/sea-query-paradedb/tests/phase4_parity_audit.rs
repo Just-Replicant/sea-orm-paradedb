@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 //! Phase 4 dual parity audit:
 //! 1. Full reconciliation of vendored `api.json5` (operators, functions, types/tokenizers).
 //! 2. Full walk of the ParadeDB 0.28.3 user-facing `pdb.*` SQL function & view reference,
@@ -296,6 +298,10 @@ fn api_json5_full_reconciliation() {
         (
             "PDB_TYPE_TOKENIZER_EDGE_NGRAM",
             PDB_TYPE_TOKENIZER_EDGE_NGRAM,
+        ),
+        (
+            "PDB_TYPE_JSON_DYNAMIC",
+            sea_query_paradedb::json::PDB_TYPE_JSON_DYNAMIC,
         ),
     ]);
 
@@ -834,6 +840,7 @@ fn crate_test_corpus() -> String {
         include_str!("phase2_snapshots.rs"),
         include_str!("phase3_snapshots.rs"),
         include_str!("phase5_snapshots.rs"),
+        include_str!("v030_snapshots.rs"),
         include_str!("readme_quickstart.rs"),
         include_str!("../examples/create_index.rs"),
     ]

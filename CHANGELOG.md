@@ -5,6 +5,31 @@ All notable changes to this workspace are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-29
+
+### Breaking Changes
+
+- Raised minimum supported `pg_search` version floor to `0.28.4` (`MIN_PG_SEARCH_VERSION = "0.28.4"`).
+- `ParadeDbSelectExt::pdb_select_score` now requires an explicit `ScoreVisibility` (`PrivateIndex` or `Omit`) so BM25 scores are not silently returned on multi-tenant endpoints.
+- `ParadeDbSelectExt::pdb_order_by_score_desc_with_tiebreak` now requires an explicit `limit: u64` parameter to enforce Top-K pushdown.
+- `UnfilteredAnnShape` default changed from `IsNotNull` to `PdbAll` (`pdb.all()`) to match ParadeDB 0.28+ ANN pushdown.
+- `sea-orm-paradedb` default features are now `["migration", "runtime", "vector", "macros"]`.
+
+### Added
+
+- **Dynamic JSONB Indexing (`json`):** `JsonDynamicRules`, `JsonDynamicRule`, `JsonDynamicMatch`, `JsonDynamicType`, `ParadeDbField::json_dynamic`, dot-key escaping helpers (`escape_json_key_dots`, `json_literal_dot_query`).
+- **Native `pdb.vector(N)` & Extended Vector Types (`types`, `vector`):** `PdbVector`, `pdb_vector_column_type`, `PdbHalfVec`, `PdbSparseVec`, `PdbBitVec`, `scalar_subquery_rhs`, `VectorExplainMetrics`, and pgvector-to-pdb.vector migration DDL.
+- **Typed Facets & `filters` Aggregation (`agg`, `facet`):** `FiltersAgg`, `Agg::filters`, typed facet structs (`TermsFacet`, `RangeFacet`, `HistogramFacet`, `DateHistogramFacet`, `StatsFacet`, `PercentilesFacet`, `CardinalityFacet`, `TopHitsFacet`, `FiltersFacet`, `FacetResult`), and `decode_facet` helpers.
+- **Chunked / RAG Document Search (`chunk`):** `ChunkSearchBuilder::nearest_documents` generating ParadeDB `distinct_by` pushdown SQL + `ExplainPlan::assert_distinct_by`.
+- **Pagination & Keyset Search-After (`page`):** `validate_offset`, `pdb_offset_checked`, `pdb_offset_with_cap`, `SearchAfter` / `pdb_search_after`.
+- **Full-Text Search Recipes (`search`):** `multi_match`, `autocomplete`, `boolean`, `tokenize_preview`, `external_index_and`, `case_order_union_all`, and `PdbQuery::{and, or, not}`.
+- **Hybrid Ranking (`hybrid`):** N-branch RRF with `RrfBranch::recency` and linear score fusion (`LinearFusionBuilder`, `Normalization::{MinMax, ZScore}`, `execute_linear`).
+- **Session GUCs & Recall Measurement (`guc`, `session`):** All 59 `ParadeDbGuc` entries, typed `set_local`/`set`/`reset`/`show` helpers, `set_planner_warnings_error`, `vector_exact_search`, `recall_at_k`, `measure_recall_at_k`, and `pg_search_version_probe`.
+- **Operations, Citus, Replication & V1 Migration (`migration`, `citus`, `replication`, `migrate_v1`, `diagnostics`):** `rebuild_index_zero_downtime`, `poll_index_build_progress`, `alter_extension_update`, `readiness_check`, Citus distributed table helpers, logical replication helpers, and V1 SQL rewriter.
+- **Proc Macros (`sea-orm-paradedb-macros`):** `#[derive(ParadeDbIndex)]`, `#[derive(ParadeDbEntity)]`, and `#[paradedb(facet)]` / `#[paradedb(rrf_score)]` on `#[derive(ParadeDbSearchResult)]`.
+- **SeaORM 1.1 Compatibility Crate (`sea-orm-1-paradedb`):** New workspace crate targeting `sea-orm 1.1` and `sea-query 0.32`.
+- **Optional Native Range Support (`range`):** `native-range` feature backed by `sea-query-postgres-types`.
+
 ## [0.2.2](https://github.com/Just-Replicant/sea-orm-paradedb/compare/sea-orm-paradedb-v0.2.1...sea-orm-paradedb-v0.2.2) - 2026-12-29
 
 ### Other

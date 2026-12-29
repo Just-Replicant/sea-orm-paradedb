@@ -940,3 +940,102 @@ fn sql_has_top_level_limit(sql: &str) -> bool {
     }
     false
 }
+
+/// Explicit BM25 score visibility policy required for `pdb.score()` projections.
+///
+/// BM25 IDF statistics cover every indexed row, including RLS-hidden rows and
+/// dead tuples until `VACUUM`. Callers must explicitly acknowledge this with
+/// [`ScoreVisibility::PrivateIndex`] before projecting scores, or pass
+/// [`ScoreVisibility::Omit`] to refuse score projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScoreVisibility {
+    /// Index is private or BM25 corpus statistics are safe to expose.
+    PrivateIndex,
+    /// Refuse to project BM25 scores.
+    Omit,
+}
+
+/// Builds `pdb.score(key)` only when `visibility` is [`ScoreVisibility::PrivateIndex`].
+///
+/// Returns [`ValidationError::ScoreOmittedByVisibility`] under [`ScoreVisibility::Omit`].
+pub fn score_with_visibility<C: IntoColumnRef>(
+    key_col: C,
+    visibility: ScoreVisibility,
+) -> Result<Expr, ValidationError> {
+    match visibility {
+        ScoreVisibility::PrivateIndex => Ok(score(key_col)),
+        ScoreVisibility::Omit => Err(ValidationError::ScoreOmittedByVisibility),
+    }
+}
+
+/// Builds `pdb.score(expr)` only when `visibility` is [`ScoreVisibility::PrivateIndex`].
+pub fn score_expr_with_visibility(
+    key_expr: Expr,
+    visibility: ScoreVisibility,
+) -> Result<Expr, ValidationError> {
+    match visibility {
+        ScoreVisibility::PrivateIndex => Ok(score_expr(key_expr)),
+        ScoreVisibility::Omit => Err(ValidationError::ScoreOmittedByVisibility),
+    }
+}
+
+/// Builds an additive score expression `pdb.score(k1) + pdb.score(k2) + ...`.
+///
+/// Works for both single-table multi-key/multi-field queries and joins.
+pub fn score_sum<I, C>(keys: I, visibility: ScoreVisibility) -> Result<Expr, ValidationError>
+where
+    I: IntoIterator<Item = C>,
+    C: IntoColumnRef,
+{
+    if visibility == ScoreVisibility::Omit {
+        return Err(ValidationError::ScoreOmittedByVisibility);
+    }
+    let mut exprs: Vec<Expr> = keys.into_iter().map(score).collect();
+    if exprs.is_empty() {
+        return Err(ValidationError::InvalidJoinConfig(
+            "score_sum requires at least one key column".to_string(),
+        ));
+    }
+    let mut acc = exprs.remove(0);
+    for next in exprs {
+        acc = Expr::cust_with_exprs("($1 + $2)", [acc, next]);
+    }
+    Ok(acc)
+}
+
+/// Builds a positive-weighted score expression `(w1 * pdb.score(k1)) + (w2 * pdb.score(k2)) + ...`.
+///
+/// Every weight must be finite and strictly positive (`> 0.0`).
+pub fn score_weighted<I, C>(
+    weighted_keys: I,
+    visibility: ScoreVisibility,
+) -> Result<Expr, ValidationError>
+where
+    I: IntoIterator<Item = (C, f64)>,
+    C: IntoColumnRef,
+{
+    if visibility == ScoreVisibility::Omit {
+        return Err(ValidationError::ScoreOmittedByVisibility);
+    }
+    let items: Vec<(C, f64)> = weighted_keys.into_iter().collect();
+    if items.is_empty() {
+        return Err(ValidationError::InvalidJoinConfig(
+            "score_weighted requires at least one (key, weight) pair".to_string(),
+        ));
+    }
+    let mut terms = Vec::with_capacity(items.len());
+    for (col, weight) in items {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(ValidationError::InvalidJoinConfig(format!(
+                "score_weighted requires finite positive weight, got {weight}"
+            )));
+        }
+        let s = score(col);
+        terms.push(Expr::cust_with_exprs(format!("({weight} * $1)"), [s]));
+    }
+    let mut acc = terms.remove(0);
+    for next in terms {
+        acc = Expr::cust_with_exprs("($1 + $2)", [acc, next]);
+    }
+    Ok(acc)
+}

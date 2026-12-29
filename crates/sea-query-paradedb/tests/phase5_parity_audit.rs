@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 //! Phase 5 (0.2.0) full `api.json5` parity audit: verifies 100% coverage of all 10 operators,
 //! 29 `pdb.*` functions, and 19 types with zero deferred symbols.
 
@@ -82,6 +84,7 @@ fn api_json5_has_zero_deferred_symbols_in_phase5() {
         include_str!("phase2_snapshots.rs"),
         include_str!("phase3_snapshots.rs"),
         include_str!("phase5_snapshots.rs"),
+        include_str!("v030_snapshots.rs"),
         include_str!("readme_quickstart.rs"),
         include_str!("../examples/create_index.rs"),
     ]
@@ -89,7 +92,7 @@ fn api_json5_has_zero_deferred_symbols_in_phase5() {
 
     assert_eq!(manifest.operators.len(), 10);
     assert_eq!(manifest.functions.len(), 29);
-    assert_eq!(manifest.types.len(), 19);
+    assert_eq!(manifest.types.len(), 20);
 
     for (k, op) in &manifest.operators {
         assert!(
@@ -107,5 +110,23 @@ fn api_json5_has_zero_deferred_symbols_in_phase5() {
         let present = corpus.contains(ty.as_str())
             || (ty == "pdb.query" && corpus.contains("PDB_TYPE_QUERY"));
         assert!(present, "type {k} ({ty}) missing from test corpus");
+    }
+}
+
+#[test]
+fn v030_gucs_and_json_dynamic_parity() {
+    use sea_query_paradedb::guc::ParadeDbGuc;
+    use sea_query_paradedb::json::PDB_TYPE_JSON_DYNAMIC;
+    use std::collections::BTreeSet;
+
+    assert_eq!(PDB_TYPE_JSON_DYNAMIC, "pdb.json_dynamic");
+    assert_eq!(ParadeDbGuc::ALL.len(), 59);
+    let unique: BTreeSet<&str> = ParadeDbGuc::ALL.iter().map(|g| g.name()).collect();
+    assert_eq!(unique.len(), 59, "all 59 GUCs must have unique names");
+    for name in unique {
+        assert!(
+            name.starts_with("paradedb.") || name.starts_with("pdb."),
+            "unexpected GUC prefix: {name}"
+        );
     }
 }

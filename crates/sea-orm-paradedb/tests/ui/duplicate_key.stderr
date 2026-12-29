@@ -1,0 +1,5 @@
+error: duplicate #[paradedb(key)] attribute; only one key column is allowed
+ --> tests/ui/duplicate_key.rs:9:5
+  |
+9 |     id2: i32,
+  |     ^^^

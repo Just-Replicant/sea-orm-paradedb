@@ -35,8 +35,10 @@ use sea_query_paradedb::vector::IntoPdbVector;
 
 use crate::error::ValidationError;
 use crate::expr::{IntoPdbRhs, IntoPdbTermSet, ParadeDbExpr};
+use crate::hybrid::LinearFusionBuilder;
 use crate::query::PdbQuery;
 use crate::search::{self, MoreLikeThisOptions};
+use crate::select_ext::ParadeDbCheckedSelect;
 
 /// Extension trait adding ParadeDB lexical search operators to any SeaORM [`ColumnTrait`].
 ///
@@ -168,9 +170,20 @@ pub trait ParadeDbEntityExt: EntityTrait {
         search::table_search(Self::default().table_ref(), query)
     }
 
+    /// Starts a checked [`ParadeDbCheckedSelect`] for this entity so scoring, snippet,
+    /// and `LIMIT` rules are validated automatically before execution.
+    fn find_checked() -> ParadeDbCheckedSelect<Self> {
+        ParadeDbCheckedSelect::new(Self::find())
+    }
+
     /// Starts a hybrid [`RrfBuilder`] pre-configured with this entity's table.
     fn pdb_rrf() -> RrfBuilder {
         hybrid::rrf().from(Self::default().table_ref())
+    }
+
+    /// Starts a hybrid [`LinearFusionBuilder`] pre-configured with this entity's table.
+    fn pdb_linear() -> LinearFusionBuilder {
+        hybrid::linear().from(Self::default().table_ref())
     }
 }
 

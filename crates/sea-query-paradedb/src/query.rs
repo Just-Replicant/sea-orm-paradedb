@@ -100,6 +100,33 @@ impl PdbQuery {
             expr: apply_tokenizer_cast(self.expr, tokenizer)?,
         })
     }
+
+    /// Combines two `PdbQuery` expressions with SQL `AND` inside parentheses.
+    #[must_use]
+    pub fn and(self, other: impl Into<Self>) -> Self {
+        let other = other.into();
+        Self {
+            expr: Expr::cust_with_exprs("($1 AND $2)", [self.expr, other.expr]),
+        }
+    }
+
+    /// Combines two `PdbQuery` expressions with SQL `OR` inside parentheses.
+    #[must_use]
+    pub fn or(self, other: impl Into<Self>) -> Self {
+        let other = other.into();
+        Self {
+            expr: Expr::cust_with_exprs("($1 OR $2)", [self.expr, other.expr]),
+        }
+    }
+
+    /// Negates a `PdbQuery` expression with SQL `NOT`.
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(self) -> Self {
+        Self {
+            expr: Expr::cust_with_exprs("(NOT $1)", [self.expr]),
+        }
+    }
 }
 
 impl From<PdbQuery> for Expr {
@@ -119,5 +146,13 @@ impl From<ProximityExpr> for PdbQuery {
 impl From<Expr> for PdbQuery {
     fn from(expr: Expr) -> Self {
         Self::from_expr(expr)
+    }
+}
+
+impl std::ops::Not for PdbQuery {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
+        PdbQuery::not(self)
     }
 }

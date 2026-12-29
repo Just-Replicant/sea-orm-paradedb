@@ -16,7 +16,7 @@
 //! assert!(sql.contains("pdb.term_set"));
 //! ```
 
-use sea_query::{Expr, IntoColumnRef, IntoTableRef, Value};
+use sea_query::{Expr, ExprTrait, IntoColumnRef, IntoTableRef, Value};
 
 use crate::error::ValidationError;
 use crate::expr::{
@@ -1037,4 +1037,317 @@ where
         return Err(ValidationError::EmptyQueryValue);
     }
     Ok(owned)
+}
+
+pub use crate::scoring::{
+    ScoreVisibility, score_expr_with_visibility, score_sum, score_weighted, score_with_visibility,
+};
+
+/// Operator used per field by [`multi_match`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MultiMatchOperator {
+    /// Match any token (`|||`, default).
+    #[default]
+    Any,
+    /// Match all tokens (`&&&`).
+    All,
+    /// Match phrase (`###`).
+    Phrase,
+}
+
+/// Options for [`multi_match`].
+#[derive(Debug, Clone, Default)]
+pub struct MultiMatchOptions {
+    /// Per-field operator (default: `|||`).
+    pub operator: MultiMatchOperator,
+    /// Optional fuzzy distance applied to each field's query (`0..=2`).
+    pub fuzzy: Option<FuzzyOptions>,
+    /// Optional per-field boost weights (by field index; defaults to `1.0` / unboosted).
+    pub boosts: Vec<Option<f32>>,
+}
+
+impl MultiMatchOptions {
+    /// Selects the per-field operator (`|||`, `&&&`, or `###`).
+    #[must_use]
+    pub const fn operator(mut self, operator: MultiMatchOperator) -> Self {
+        self.operator = operator;
+        self
+    }
+
+    /// Enables fuzzy matching on every field.
+    #[must_use]
+    pub const fn fuzzy(mut self, fuzzy: FuzzyOptions) -> Self {
+        self.fuzzy = Some(fuzzy);
+        self
+    }
+
+    /// Sets per-field boost factors aligned with `fields`.
+    #[must_use]
+    pub fn boosts(mut self, boosts: impl IntoIterator<Item = Option<f32>>) -> Self {
+        self.boosts = boosts.into_iter().collect();
+        self
+    }
+}
+
+/// Builds a single-level `OR` of per-field ParadeDB predicates so Top-K pushdown
+/// stays on one query level.
+///
+/// ParadeDB lowers `(f1 ||| q) OR (f2 ||| q)` to a single Tantivy disjunction.
+/// Never use `UNION ALL` of per-field searches followed by an outer sort.
+pub fn multi_match<I, C>(
+    fields: I,
+    text: impl Into<String>,
+    options: MultiMatchOptions,
+) -> Result<Expr, ValidationError>
+where
+    I: IntoIterator<Item = C>,
+    C: IntoColumnRef,
+{
+    let text = require_query_text(text.into())?;
+    let cols: Vec<C> = fields.into_iter().collect();
+    if cols.is_empty() {
+        return Err(ValidationError::EmptyMultiMatchFields);
+    }
+    let op = match options.operator {
+        MultiMatchOperator::Any => crate::expr::OP_OR,
+        MultiMatchOperator::All => crate::expr::OP_AND,
+        MultiMatchOperator::Phrase => crate::expr::OP_PHRASE,
+    };
+
+    let mut predicates = Vec::with_capacity(cols.len());
+    for (idx, col) in cols.into_iter().enumerate() {
+        let mut rhs = Expr::val(text.clone());
+        if let Some(fuzzy_opts) = options.fuzzy {
+            rhs = apply_fuzzy_cast(rhs, fuzzy_opts)?;
+        }
+        if let Some(Some(factor)) = options.boosts.get(idx) {
+            rhs = apply_boost_cast(rhs, *factor)?;
+        }
+        predicates.push(pdb_binary(Expr::col(col), op, rhs));
+    }
+
+    let mut acc = predicates.remove(0);
+    for next in predicates {
+        acc = acc.or(next);
+    }
+    Ok(acc)
+}
+
+/// Options for [`autocomplete`].
+#[derive(Debug, Clone, Default)]
+pub struct AutocompleteOptions {
+    /// Optional `edge_ngram` field alias (e.g. `title_ngram`) to combine with `pdb.phrase_prefix`.
+    pub edge_ngram_alias: Option<String>,
+    /// Optional `max_expansion` for `pdb.phrase_prefix`.
+    pub max_expansion: Option<u32>,
+    /// Optional boost on the `pdb.phrase_prefix` clause.
+    pub prefix_boost: Option<f32>,
+}
+
+impl AutocompleteOptions {
+    /// Combines an `edge_ngram` aliased field (`col::pdb.alias(alias)`) with `pdb.phrase_prefix`.
+    #[must_use]
+    pub fn edge_ngram_alias(mut self, alias: impl Into<String>) -> Self {
+        self.edge_ngram_alias = Some(alias.into());
+        self
+    }
+
+    /// Sets `max_expansion` on the `pdb.phrase_prefix` clause.
+    #[must_use]
+    pub const fn max_expansion(mut self, max: u32) -> Self {
+        self.max_expansion = Some(max);
+        self
+    }
+
+    /// Sets a BM25 boost on the `pdb.phrase_prefix` clause.
+    #[must_use]
+    pub const fn prefix_boost(mut self, factor: f32) -> Self {
+        self.prefix_boost = Some(factor);
+        self
+    }
+}
+
+/// Builds an autocomplete predicate using `pdb.phrase_prefix` and, when configured,
+/// an `edge_ngram` aliased field in a single-level `OR`.
+pub fn autocomplete<C: IntoColumnRef + Clone>(
+    col: C,
+    prefix: impl Into<String>,
+    options: AutocompleteOptions,
+) -> Result<Expr, ValidationError> {
+    let raw = require_query_text(prefix.into())?;
+    let tokens: Vec<String> = raw.split_whitespace().map(ToOwned::to_owned).collect();
+    let mut prefix_query = phrase_prefix(tokens, options.max_expansion)?;
+    if let Some(factor) = options.prefix_boost {
+        prefix_query = prefix_query.boost(factor)?;
+    }
+    let prefix_pred = pdb_binary(Expr::col(col.clone()), OP_SEARCH, prefix_query.into_expr());
+
+    if let Some(alias_name) = options.edge_ngram_alias {
+        let ngram_col = alias(col, &alias_name)?;
+        let ngram_pred = pdb_binary(ngram_col, crate::expr::OP_AND, Expr::val(raw));
+        Ok(ngram_pred.or(prefix_pred))
+    } else {
+        Ok(prefix_pred)
+    }
+}
+
+/// Boolean query builder emitting SQL `AND` / `OR` / `NOT` of ParadeDB predicates,
+/// which ParadeDB lowers to Tantivy boolean queries.
+#[derive(Debug, Clone, Default)]
+pub struct BooleanQuery {
+    must: Vec<Expr>,
+    should: Vec<Expr>,
+    must_not: Vec<Expr>,
+}
+
+impl BooleanQuery {
+    /// Creates an empty [`BooleanQuery`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a required (`AND`) predicate.
+    #[must_use]
+    pub fn must(mut self, predicate: Expr) -> Self {
+        self.must.push(predicate);
+        self
+    }
+
+    /// Adds an optional (`OR`) predicate. Multiple `should` clauses are ORed together
+    /// and ANDed with any `must` / `must_not` clauses.
+    #[must_use]
+    pub fn should(mut self, predicate: Expr) -> Self {
+        self.should.push(predicate);
+        self
+    }
+
+    /// Adds an excluded (`NOT`) predicate.
+    #[must_use]
+    pub fn must_not(mut self, predicate: Expr) -> Self {
+        self.must_not.push(predicate);
+        self
+    }
+
+    /// Builds the combined SQL boolean expression.
+    pub fn build(self) -> Result<Expr, ValidationError> {
+        if self.must.is_empty() && self.should.is_empty() && self.must_not.is_empty() {
+            return Err(ValidationError::EmptyBooleanQuery);
+        }
+        let mut parts: Vec<Expr> = Vec::new();
+        parts.extend(self.must);
+        if !self.should.is_empty() {
+            let mut should_iter = self.should.into_iter();
+            let mut or_acc = should_iter.next().expect("non-empty");
+            for s in should_iter {
+                or_acc = or_acc.or(s);
+            }
+            parts.push(or_acc);
+        }
+        for neg in self.must_not {
+            parts.push(Expr::cust_with_exprs("NOT ($1)", [neg]));
+        }
+        let mut iter = parts.into_iter();
+        let mut acc = iter.next().expect("non-empty");
+        for p in iter {
+            acc = acc.and(p);
+        }
+        Ok(acc)
+    }
+}
+
+/// Creates a new [`BooleanQuery`] builder (`must` / `should` / `must_not`).
+#[must_use]
+pub fn boolean() -> BooleanQuery {
+    BooleanQuery::new()
+}
+
+/// Emits `'<text>'::<tokenizer>::text[]` for debugging how ParadeDB tokenizes text.
+pub fn tokenize_preview(
+    text: impl AsRef<str>,
+    tokenizer: &Tokenizer,
+) -> Result<Expr, ValidationError> {
+    let cast = tokenizer.to_sql_cast()?;
+    let quoted = crate::tokenizer::quote_sql_string(text.as_ref());
+    Ok(Expr::cust(format!("{quoted}::{cast}::text[]")))
+}
+
+/// Combines a ParadeDB predicate with an external-index predicate (e.g. GiST `ltree`
+/// or PostGIS/geometric predicate) using `AND` so ParadeDB can combine a bitmap index scan.
+///
+/// Note: ParadeDB combines external indexes only under `AND` (`OR` / `NOT` stay ordinary SQL).
+#[must_use]
+pub fn external_index_and(paradedb_predicate: Expr, external_predicate: Expr) -> Expr {
+    paradedb_predicate.and(external_predicate)
+}
+
+/// Merges per-value Top-K `CASE` ordering branches with `UNION ALL`, matching the
+/// ParadeDB Top-K docs for discrete priority ordering without losing Top-K pushdown.
+///
+/// Each branch must already include its own `ORDER BY ... LIMIT`.
+pub fn case_order_union_all(
+    branches: Vec<sea_query::SelectStatement>,
+    final_limit: u64,
+) -> Result<(String, sea_query::Values), ValidationError> {
+    if branches.is_empty() {
+        return Err(ValidationError::EmptyCaseOrderValues);
+    }
+    if final_limit == 0 {
+        return Err(ValidationError::InvalidJoinConfig(
+            "case_order_union_all requires final_limit >= 1".to_string(),
+        ));
+    }
+    let mut all_values = sea_query::Values(Vec::new());
+    let mut rendered_branches = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let (sql, vals) = branch.build(sea_query::PostgresQueryBuilder);
+        let offset = all_values.0.len();
+        let shifted = shift_placeholders(&sql, offset);
+        all_values.0.extend(vals.0);
+        rendered_branches.push(format!("({shifted})"));
+    }
+    let combined = format!(
+        "SELECT * FROM ({}) AS _pdb_case_union LIMIT {final_limit}",
+        rendered_branches.join(" UNION ALL ")
+    );
+    Ok((combined, all_values))
+}
+
+fn shift_placeholders(sql: &str, offset: usize) -> String {
+    if offset == 0 {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + 16);
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            if in_single && i < bytes.len() && bytes[i] == b'\'' {
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(n) = sql[start..end].parse::<usize>() {
+                out.push('$');
+                out.push_str(&(n + offset).to_string());
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }

@@ -34,7 +34,7 @@
 
 use sea_orm::FromQueryResult;
 
-use crate::search::{SnippetOptions, SnippetPositionsOptions, SnippetsOptions};
+use crate::search::{ScoreVisibility, SnippetOptions, SnippetPositionsOptions, SnippetsOptions};
 use sea_query::Expr;
 
 /// Marks a [`FromQueryResult`] type that carries ParadeDB search projections.
@@ -73,11 +73,23 @@ pub trait ParadeDbSearchResult: FromQueryResult {
     fn pdb_distance_alias() -> Option<&'static str> {
         None
     }
+
+    /// Alias of a facet aggregation JSON column (`#[paradedb(facet)]`), if selected.
+    fn pdb_facet_alias() -> Option<&'static str> {
+        None
+    }
+
+    /// Alias of a hybrid RRF score column (`#[paradedb(rrf_score)]`), if selected.
+    fn pdb_rrf_score_alias() -> Option<&'static str> {
+        None
+    }
 }
 
 /// Options used by [`crate::select_ext::ParadeDbSelectExt::pdb_project`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParadeDbProjection {
+    /// Explicit BM25 score visibility policy for `#[paradedb(score)]` projections.
+    pub score_visibility: ScoreVisibility,
     /// Options for `pdb.snippet` when the result type marks a snippet field.
     pub snippet: SnippetOptions,
     /// Options for `pdb.snippets` when the result type marks a snippets field.
@@ -114,6 +126,27 @@ impl ParadeDbProjection {
     #[must_use]
     pub fn distance(mut self, distance: Expr) -> Self {
         self.distance = Some(distance);
+        self
+    }
+}
+
+impl Default for ParadeDbProjection {
+    fn default() -> Self {
+        Self {
+            score_visibility: ScoreVisibility::PrivateIndex,
+            snippet: SnippetOptions::default(),
+            snippets: SnippetsOptions::default(),
+            snippet_positions: SnippetPositionsOptions::default(),
+            distance: None,
+        }
+    }
+}
+
+impl ParadeDbProjection {
+    /// Sets the explicit [`ScoreVisibility`] policy for `#[paradedb(score)]` projections.
+    #[must_use]
+    pub const fn score_visibility(mut self, visibility: ScoreVisibility) -> Self {
+        self.score_visibility = visibility;
         self
     }
 }

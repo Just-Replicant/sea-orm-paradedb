@@ -37,7 +37,11 @@ fn select_ext_score_snippets_and_limit() {
         .column(mock_items::Column::Id)
         .column(mock_items::Column::Description)
         .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
         .pdb_select_explain_score(mock_items::Column::Id, "score_detail")
         .unwrap()
@@ -65,7 +69,7 @@ fn select_ext_score_snippets_and_limit() {
             SnippetPositionsOptions::default().limit(2).offset(0),
         )
         .unwrap()
-        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id, 10)
         .unwrap()
         .limit(10)
         .pdb_require_limit()
@@ -117,7 +121,11 @@ fn select_ext_rejects_fuzzy_highlighting_missing_predicate_and_missing_limit() {
 
     // Missing predicate rejected on pdb_select_score, score order, and pdb_snippet
     let err = mock_items::Entity::find()
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap_err();
     assert!(matches!(
         err,
@@ -134,7 +142,11 @@ fn select_ext_rejects_fuzzy_highlighting_missing_predicate_and_missing_limit() {
 
     let err = mock_items::Entity::find()
         .filter(mock_items::Column::Description.pdb_match_any("shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score-col")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score-col",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap_err();
     assert!(matches!(err, ValidationError::InvalidAlias(_)));
 
@@ -209,7 +221,11 @@ struct ScoreRow {
 async fn checked_fetch_enforces_limit_and_loads_rows() {
     let err = mock_items::Entity::find()
         .filter(mock_items::Column::Description.pdb_match_any("shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
         .pdb_all_checked(&MockDatabase::new(DatabaseBackend::Postgres).into_connection())
         .await
@@ -229,9 +245,13 @@ async fn checked_fetch_enforces_limit_and_loads_rows() {
         .select_only()
         .column(mock_items::Column::Id)
         .filter(mock_items::Column::Description.pdb_match_any("shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
-        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id, 10)
         .unwrap()
         .pdb_limit(5)
         .unwrap()

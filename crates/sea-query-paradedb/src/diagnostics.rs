@@ -779,3 +779,68 @@ fn validate_ctid(ctid: &str) -> Result<(), ValidationError> {
     }
     Ok(())
 }
+
+/// Lightweight readiness probe query: `SELECT pdb.version_info()`.
+///
+/// Safe to run through a transaction-mode connection pooler such as PgDog.
+/// Note: concurrent index builds (`CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY`)
+/// still require a session-mode connection.
+#[must_use]
+pub fn readiness_probe_sql() -> &'static str {
+    "SELECT pdb.version_info()"
+}
+
+/// Alias for [`readiness_probe_sql`] documented for PgDog transaction-pooler readiness.
+#[must_use]
+pub fn pgdog_readiness_sql() -> &'static str {
+    readiness_probe_sql()
+}
+
+/// Returns a query against `pg_stat_progress_create_index` to monitor concurrent
+/// ParadeDB index rebuilds from a second connection.
+pub fn index_progress_sql(index_name: Option<&str>) -> Result<String, ValidationError> {
+    let base = "SELECT p.pid, p.relid::regclass::text AS table_name, p.index_relid::regclass::text AS index_name, p.command, p.phase, p.blocks_total, p.blocks_done, p.tuples_total, p.tuples_done FROM pg_stat_progress_create_index p";
+    if let Some(name) = index_name {
+        let trimmed = require_non_empty("index_name", name)?;
+        let quoted = crate::tokenizer::quote_sql_string(&trimmed);
+        Ok(format!(
+            "{base} JOIN pg_class c ON c.oid = p.index_relid WHERE c.relname = {quoted}"
+        ))
+    } else {
+        Ok(base.to_string())
+    }
+}
+
+/// Generates `GRANT` statements for ParadeDB diagnostics & maintenance roles
+/// (`pg_stat_scan_tables`, `pg_monitor`, and `MAINTAIN` on the target table).
+pub fn grant_diagnostics_sql(
+    role: &str,
+    table: Option<&str>,
+) -> Result<Vec<String>, ValidationError> {
+    let role = require_non_empty("role", role)?;
+    let q_role = format!("\"{}\"", role.replace('"', "\"\""));
+    let mut stmts = vec![
+        format!("GRANT pg_stat_scan_tables TO {q_role}"),
+        format!("GRANT pg_monitor TO {q_role}"),
+    ];
+    if let Some(tbl) = table {
+        let tbl = require_non_empty("table", tbl)?;
+        let q_tbl = format!("\"{}\"", tbl.replace('"', "\"\""));
+        stmts.push(format!("GRANT MAINTAIN ON TABLE {q_tbl} TO {q_role}"));
+    }
+    Ok(stmts)
+}
+
+/// Renders `VACUUM (ANALYZE) "<table>"` for clearing dead tuples after bulk deletes
+/// in BM25 score-sensitive workflows.
+pub fn vacuum_analyze_sql(table: &str) -> Result<String, ValidationError> {
+    let tbl = require_non_empty("table", table)?;
+    let q_tbl = format!("\"{}\"", tbl.replace('"', "\"\""));
+    Ok(format!("VACUUM (ANALYZE) {q_tbl}"))
+}
+
+/// Renders `SELECT pdb.merge_lock_garbage_collect()`.
+#[must_use]
+pub fn merge_lock_gc_sql() -> &'static str {
+    "SELECT pdb.merge_lock_garbage_collect()"
+}

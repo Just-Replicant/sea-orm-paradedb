@@ -1,6 +1,6 @@
 //! ParadeDB tokenizers, token filters, and per-field index options.
 //!
-//! Supports all 13 `pg_search` 0.28.3 tokenizers:
+//! Supports all 13 `pg_search` 0.28.4+ tokenizers:
 //! `unicode_words`, `simple`, `icu`, `chinese_compatible`, `jieba`, `lindera`,
 //! `literal`, `literal_normalized`, `ngram`, `edge_ngram`, `regex_pattern`,
 //! `source_code`, and `whitespace`.
@@ -867,7 +867,7 @@ impl EdgeNgramOptions {
 impl_field_option_methods!(EdgeNgramOptions);
 impl_token_filter_methods!(EdgeNgramOptions);
 
-/// A ParadeDB `pg_search` 0.28.3 tokenizer configuration.
+/// A ParadeDB `pg_search` 0.28.4+ tokenizer configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tokenizer {
     /// Default Unicode UAX #29 word tokenizer (`pdb.unicode_words`).

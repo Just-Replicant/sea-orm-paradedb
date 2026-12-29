@@ -515,3 +515,130 @@ pub async fn reindex_concurrently(conn: &DatabaseConnection, name: &str) -> Resu
     conn.execute_unprepared(&sql).await?;
     Ok(())
 }
+
+/// Progress snapshot from PostgreSQL's `pg_stat_progress_create_index` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexBuildProgress {
+    /// Backend process ID running the index build.
+    pub pid: i32,
+    /// Target table name.
+    pub table_name: String,
+    /// Target index name.
+    pub index_name: String,
+    /// SQL command (`CREATE INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, etc.).
+    pub command: String,
+    /// Current build phase.
+    pub phase: String,
+    /// Total blocks to scan.
+    pub blocks_total: i64,
+    /// Blocks scanned so far.
+    pub blocks_done: i64,
+    /// Total tuples to index.
+    pub tuples_total: i64,
+    /// Tuples indexed so far.
+    pub tuples_done: i64,
+}
+
+/// Polls `pg_stat_progress_create_index` from a second connection during a concurrent build.
+pub async fn poll_index_build_progress(
+    conn: &DatabaseConnection,
+    index_name: Option<&str>,
+) -> Result<Vec<IndexBuildProgress>, DbErr> {
+    ensure_postgres(conn.get_database_backend())?;
+    let sql = sea_query_paradedb::diagnostics::index_progress_sql(index_name)
+        .map_err(validation_to_db_err)?;
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql,
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(IndexBuildProgress {
+            pid: row.try_get("", "pid")?,
+            table_name: row.try_get("", "table_name")?,
+            index_name: row.try_get("", "index_name")?,
+            command: row.try_get("", "command")?,
+            phase: row.try_get("", "phase")?,
+            blocks_total: row.try_get("", "blocks_total")?,
+            blocks_done: row.try_get("", "blocks_done")?,
+            tuples_total: row.try_get("", "tuples_total")?,
+            tuples_done: row.try_get("", "tuples_done")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Zero-downtime ParadeDB index rebuild orchestrator:
+///
+/// 1. Creates the replacement index (`*_v2`) concurrently.
+/// 2. Verifies `indisvalid && indisready && indislive` via [`paradedb_index_status`].
+/// 3. Drops the old index concurrently.
+/// 4. On any error or invalid index state, cleans up leftover `INVALID` indexes on the table.
+pub async fn rebuild_index_zero_downtime(
+    conn: &DatabaseConnection,
+    table_name: &str,
+    old_index_name: &str,
+    new_index_name: &str,
+    new_stmt: &ParadeDbIndexCreateStatement,
+) -> Result<ParadeDbIndexStatus, DbErr> {
+    ensure_postgres(conn.get_database_backend())?;
+    if let Err(err) = create_index_concurrently(conn, new_stmt.clone()).await {
+        let _ = drop_invalid_paradedb_indexes(conn, table_name).await;
+        return Err(err);
+    }
+    let status = paradedb_index_status(conn, new_index_name)
+        .await?
+        .ok_or_else(|| {
+            DbErr::Custom(format!(
+                "rebuilt index {new_index_name:?} not found in pg_index"
+            ))
+        })?;
+    if !(status.indisvalid && status.indisready && status.indislive) {
+        let _ = drop_invalid_paradedb_indexes(conn, table_name).await;
+        return Err(DbErr::Custom(format!(
+            "rebuilt index {new_index_name:?} is not healthy (valid={}, ready={}, live={})",
+            status.indisvalid, status.indisready, status.indislive
+        )));
+    }
+    drop_index_concurrently(conn, old_index_name, true).await?;
+    Ok(status)
+}
+
+/// Executes `ALTER EXTENSION pg_search UPDATE [TO '<version>']`.
+pub async fn alter_extension_update(
+    conn: &DatabaseConnection,
+    target_version: Option<&str>,
+) -> Result<(), DbErr> {
+    ensure_postgres(conn.get_database_backend())?;
+    let sql = crate::indexing::alter_extension_update_sql(target_version)
+        .map_err(validation_to_db_err)?;
+    conn.execute_unprepared(&sql).await?;
+    Ok(())
+}
+
+/// Converts an existing pgvector `vector(N)` column to ParadeDB native `pdb.vector(N)`
+/// by dropping the old index, altering the column type, and recreating the ParadeDB index.
+pub async fn convert_pgvector_to_pdb_vector(
+    conn: &DatabaseConnection,
+    table: &str,
+    column: &str,
+    old_index_name: &str,
+    dimensions: u32,
+    recreate_index: &ParadeDbIndexCreateStatement,
+) -> Result<(), DbErr> {
+    ensure_postgres(conn.get_database_backend())?;
+    let stmts = crate::indexing::pgvector_to_pdb_vector_migration_sql(
+        table,
+        column,
+        old_index_name,
+        dimensions,
+        recreate_index,
+    )
+    .map_err(validation_to_db_err)?;
+    for sql in stmts {
+        conn.execute_unprepared(&sql).await?;
+    }
+    Ok(())
+}

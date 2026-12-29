@@ -31,7 +31,11 @@ fn main() {
         .column(mock_items::Column::Id)
         .column(mock_items::Column::Description)
         .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
         .pdb_snippet_as(
             mock_items::Column::Description,
@@ -42,7 +46,7 @@ fn main() {
                 .max_num_chars(120),
         )
         .unwrap()
-        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id, 10)
         .unwrap()
         .pdb_limit(10)
         .unwrap()

@@ -254,6 +254,11 @@ enum FieldSource {
     },
     /// Non-text expression indexed with `::pdb.alias('name')`.
     AliasExpr { expr: Expr, alias: String },
+    /// Dynamic JSON rules cast (`col::pdb.json_dynamic(...)`, `pg_search` 0.28.4+).
+    JsonDynamic {
+        column: DynIden,
+        rules: crate::json::JsonDynamicRules,
+    },
 }
 
 /// A non-vector field entry in a ParadeDB index.
@@ -367,6 +372,47 @@ impl ParadeDbField {
         }
     }
 
+    /// Indexes a JSON/JSONB column with `pdb.json_dynamic(...)` rules (`pg_search` 0.28.4+).
+    #[must_use]
+    pub fn json_dynamic<C: IntoIden>(column: C, rules: crate::json::JsonDynamicRules) -> Self {
+        Self {
+            source: FieldSource::JsonDynamic {
+                column: column.into_iden(),
+                rules,
+            },
+            tokenizer: None,
+        }
+    }
+
+    /// Indexes a scalar column as a literal text alias: `(col::pdb.literal('alias=<alias>'))`.
+    ///
+    /// Useful when indexing a numeric ID (e.g. `customer_id`) beside its scalar form so
+    /// `pdb.agg` can bucket it as a terms facet.
+    #[must_use]
+    pub fn scalar_text_alias<C: IntoIden>(column: C, alias: impl Into<String>) -> Self {
+        Self::col(column).with_tokenizer(Tokenizer::literal(
+            crate::tokenizer::LiteralOptions::default().alias(alias),
+        ))
+    }
+
+    /// Indexes `lower(col)` with the `literal` tokenizer for case-insensitive Top-K text sorts.
+    #[must_use]
+    pub fn lower_literal<C: IntoIden>(column: C) -> Self {
+        let col_sql = quote_iden(&column.into_iden());
+        Self::expr(Expr::cust(format!("lower({col_sql})"))).with_tokenizer(Tokenizer::literal(
+            crate::tokenizer::LiteralOptions::default(),
+        ))
+    }
+
+    /// Indexes `lower(col)` with the `literal` tokenizer and an explicit field alias.
+    #[must_use]
+    pub fn lower_literal_with_alias<C: IntoIden>(column: C, alias: impl Into<String>) -> Self {
+        let col_sql = quote_iden(&column.into_iden());
+        Self::expr(Expr::cust(format!("lower({col_sql})"))).with_tokenizer(Tokenizer::literal(
+            crate::tokenizer::LiteralOptions::default().alias(alias),
+        ))
+    }
+
     /// Attaches a ParadeDB tokenizer cast to this field.
     #[must_use]
     pub fn with_tokenizer(mut self, tokenizer: Tokenizer) -> Self {
@@ -420,6 +466,10 @@ impl ParadeDbField {
                         Ok(format!("(({rendered})::{cast})"))
                     }
                 }
+            }
+            (FieldSource::JsonDynamic { column, rules }, _) => {
+                let cast = rules.to_sql_cast()?;
+                Ok(format!("({}::{cast})", quote_iden(column)))
             }
             (FieldSource::AliasExpr { expr, alias }, tok_opt) => {
                 if tok_opt.is_some() {
@@ -841,6 +891,13 @@ impl ParadeDbIndexCreateStatement {
     pub fn cond_where(mut self, condition: Condition) -> Self {
         self.where_clause = Some(condition);
         self
+    }
+
+    /// Returns the partial-index `WHERE` predicate so query helpers (e.g. `.pdb_partial(...)`)
+    /// can AND it automatically and guarantee partial-index eligibility.
+    #[must_use]
+    pub fn partial_predicate(&self) -> Option<PartialIndexPredicate> {
+        self.where_clause.clone().map(PartialIndexPredicate::new)
     }
 
     /// Exposes the partial-index `WHERE` condition so query builders can repeat
@@ -1448,4 +1505,193 @@ fn validate_partition_by(partition_by: &str) -> Result<(), ValidationError> {
         })?;
     }
     Ok(())
+}
+
+/// Reusable partial-index `WHERE` predicate returned by
+/// [`ParadeDbIndexCreateStatement::partial_predicate`].
+///
+/// Pass to query helpers (such as SeaORM's `.pdb_partial(&pred)`) so the query
+/// automatically includes the exact partial-index `WHERE` condition.
+#[derive(Debug, Clone)]
+pub struct PartialIndexPredicate {
+    condition: Condition,
+}
+
+impl PartialIndexPredicate {
+    /// Wraps a SeaQuery [`Condition`] as a reusable partial-index predicate.
+    #[must_use]
+    pub fn new(condition: Condition) -> Self {
+        Self { condition }
+    }
+
+    /// Returns a cloned [`Condition`] for attaching to a query.
+    #[must_use]
+    pub fn condition(&self) -> Condition {
+        self.condition.clone()
+    }
+
+    /// Consumes this predicate and returns the underlying [`Condition`].
+    #[must_use]
+    pub fn into_condition(self) -> Condition {
+        self.condition
+    }
+}
+
+/// Formats a `halfvec(N)` SQL column type with dimension validation.
+pub fn pdb_halfvec_type(dimensions: u32) -> Result<String, ValidationError> {
+    validate_vector_dims(dimensions)?;
+    Ok(format!("halfvec({dimensions})"))
+}
+
+/// Formats a `sparsevec(N)` SQL column type with dimension validation.
+pub fn pdb_sparsevec_type(dimensions: u32) -> Result<String, ValidationError> {
+    validate_vector_dims(dimensions)?;
+    Ok(format!("sparsevec({dimensions})"))
+}
+
+/// Formats a `bit(N)` SQL column type with dimension validation.
+pub fn pdb_bit_type(dimensions: u32) -> Result<String, ValidationError> {
+    validate_vector_dims(dimensions)?;
+    Ok(format!("bit({dimensions})"))
+}
+
+fn validate_vector_dims(dimensions: u32) -> Result<(), ValidationError> {
+    if dimensions == 0 || dimensions > MAX_VECTOR_DIMENSIONS {
+        return Err(ValidationError::InvalidVectorDimensions(dimensions));
+    }
+    Ok(())
+}
+
+/// Generates `CREATE TYPE "<type_name>" AS ("col1" type1, "col2" type2, ...)`
+/// for wrapping 32+ columns into a composite type indexed via [`ParadeDbField::composite`].
+pub fn create_composite_type(
+    type_name: &str,
+    fields: &[(&str, &str)],
+) -> Result<String, ValidationError> {
+    if type_name.trim().is_empty() {
+        return Err(ValidationError::InvalidIdentifier(
+            "composite type name cannot be empty".to_string(),
+        ));
+    }
+    if fields.is_empty() {
+        return Err(ValidationError::InvalidIdentifier(
+            "composite type requires at least one field".to_string(),
+        ));
+    }
+    let mut cols = Vec::with_capacity(fields.len());
+    for (name, sql_type) in fields {
+        if name.trim().is_empty() || sql_type.trim().is_empty() {
+            return Err(ValidationError::InvalidIdentifier(
+                "composite type field name and SQL type must be non-empty".to_string(),
+            ));
+        }
+        let q_name = format!("\"{}\"", name.replace('"', "\"\""));
+        cols.push(format!("{q_name} {}", sql_type.trim()));
+    }
+    let q_type = format!("\"{}\"", type_name.replace('"', "\"\""));
+    Ok(format!("CREATE TYPE {q_type} AS ({})", cols.join(", ")))
+}
+
+/// Renders `ALTER EXTENSION pg_search UPDATE` (or `UPDATE TO '<version>'`).
+pub fn alter_extension_update_sql(target_version: Option<&str>) -> Result<String, ValidationError> {
+    match target_version {
+        None => Ok("ALTER EXTENSION pg_search UPDATE".to_string()),
+        Some(v) => {
+            if v.trim().is_empty() {
+                return Err(ValidationError::InvalidIdentifier(
+                    "target extension version cannot be empty".to_string(),
+                ));
+            }
+            Ok(format!(
+                "ALTER EXTENSION pg_search UPDATE TO {}",
+                quote_sql_string(v.trim())
+            ))
+        }
+    }
+}
+
+/// Generates the ordered DDL statements to convert an existing pgvector `vector(N)`
+/// column to ParadeDB's native `pdb.vector(N)`:
+///
+/// 1. `DROP INDEX IF EXISTS "<old_index>"`
+/// 2. `ALTER TABLE "<table>" ALTER COLUMN "<col>" TYPE pdb.vector(N) USING "<col>"::text::pdb.vector(N)`
+/// 3. Recreated `CREATE INDEX ... USING paradedb (... <col> pdb.vector_*_ops)`
+pub fn pgvector_to_pdb_vector_migration_sql(
+    table: &str,
+    column: &str,
+    old_index_name: &str,
+    dimensions: u32,
+    recreate_index: &ParadeDbIndexCreateStatement,
+) -> Result<Vec<String>, ValidationError> {
+    let col_type = pdb_vector_type(dimensions)?;
+    if table.trim().is_empty() || column.trim().is_empty() || old_index_name.trim().is_empty() {
+        return Err(ValidationError::InvalidIdentifier(
+            "table, column, and old_index_name must be non-empty".to_string(),
+        ));
+    }
+    let q_tbl = format!("\"{}\"", table.replace('"', "\"\""));
+    let q_col = format!("\"{}\"", column.replace('"', "\"\""));
+    let q_idx = format!("\"{}\"", old_index_name.replace('"', "\"\""));
+    let drop_sql = format!("DROP INDEX IF EXISTS {q_idx}");
+    let alter_sql = format!(
+        "ALTER TABLE {q_tbl} ALTER COLUMN {q_col} TYPE {col_type} USING {q_col}::text::{col_type}"
+    );
+    let create_sql = recreate_index.build_sql()?;
+    Ok(vec![drop_sql, alter_sql, create_sql])
+}
+
+/// Helper that emits a materialized view + its ParadeDB index DDL for query shapes
+/// outside join pushdown.
+#[derive(Debug, Clone)]
+pub struct MaterializedViewIndexHelper {
+    view_name: String,
+    select_sql: String,
+    index_stmt: ParadeDbIndexCreateStatement,
+}
+
+impl MaterializedViewIndexHelper {
+    /// Creates a new materialized-view + ParadeDB index helper.
+    #[must_use]
+    pub fn new(
+        view_name: impl Into<String>,
+        select_sql: impl Into<String>,
+        index_stmt: ParadeDbIndexCreateStatement,
+    ) -> Self {
+        Self {
+            view_name: view_name.into(),
+            select_sql: select_sql.into(),
+            index_stmt,
+        }
+    }
+
+    /// Builds `[CREATE MATERIALIZED VIEW ..., CREATE INDEX ... USING paradedb ...]`.
+    pub fn build_sql(&self) -> Result<Vec<String>, ValidationError> {
+        if self.view_name.trim().is_empty() || self.select_sql.trim().is_empty() {
+            return Err(ValidationError::InvalidIdentifier(
+                "view_name and select_sql must be non-empty".to_string(),
+            ));
+        }
+        let q_view = format!("\"{}\"", self.view_name.replace('"', "\"\""));
+        let mv_sql = format!(
+            "CREATE MATERIALIZED VIEW {q_view} AS {}",
+            self.select_sql.trim()
+        );
+        let idx_sql = self.index_stmt.build_sql()?;
+        Ok(vec![mv_sql, idx_sql])
+    }
+
+    /// Builds `REFRESH MATERIALIZED VIEW [CONCURRENTLY] "<view>"`.
+    pub fn refresh_sql(&self, concurrently: bool) -> Result<String, ValidationError> {
+        if self.view_name.trim().is_empty() {
+            return Err(ValidationError::InvalidIdentifier(
+                "view_name must be non-empty".to_string(),
+            ));
+        }
+        let q_view = format!("\"{}\"", self.view_name.replace('"', "\"\""));
+        if concurrently {
+            Ok(format!("REFRESH MATERIALIZED VIEW CONCURRENTLY {q_view}"))
+        } else {
+            Ok(format!("REFRESH MATERIALIZED VIEW {q_view}"))
+        }
+    }
 }

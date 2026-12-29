@@ -13,16 +13,24 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = []
-vector = ["sea-query/postgres-vector"]
+default = ["sea-query-1"]
+sea-query-1 = ["dep:sea-query"]
+sea-query-0-32 = []
+vector = ["sea-query?/postgres-vector"]
+native-range = ["dep:sea-query-postgres-types"]
 
 [dependencies]
-sea-query.workspace = true
+sea-query = { workspace = true, optional = true }
+sea-query-postgres-types = { version = "0.1", features = ["range"], optional = true }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
 json5.workspace = true
-serde.workspace = true
 sea-query = { workspace = true, features = ["derive"] }
+
+[[example]]
+name = "create_index"
+required-features = ["sea-query-1"]

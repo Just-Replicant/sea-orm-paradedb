@@ -64,7 +64,7 @@ async fn search_mock_items(
                     .max_num_chars(120),
             ),
         )?
-        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)?
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id, 10)?
         .pdb_limit(10)?;
 
     Ok(select.pdb_into_model_checked(db).await?)

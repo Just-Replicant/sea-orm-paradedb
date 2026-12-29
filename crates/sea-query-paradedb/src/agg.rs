@@ -1506,3 +1506,253 @@ fn validate_agg_field(field: &str) -> Result<(), ValidationError> {
     }
     Ok(())
 }
+
+/// SQL `FILTER (WHERE <predicate>)` bucket aggregation entry for [`FiltersAgg`].
+///
+/// ParadeDB computes multi-filter bucket aggregations via:
+/// `pdb.agg('{"filter": "*"}') FILTER (WHERE <predicate>) AS "<name>"`.
+#[derive(Debug, Clone)]
+pub struct FiltersAgg {
+    buckets: Vec<(String, Expr)>,
+    visibility: AggregateVisibility,
+}
+
+impl FiltersAgg {
+    /// Creates a new filters bucket aggregation from `(alias_name, predicate)` pairs.
+    pub fn new<I, S>(buckets: I) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = (S, Expr)>,
+        S: Into<String>,
+    {
+        let items: Vec<(String, Expr)> = buckets.into_iter().map(|(n, e)| (n.into(), e)).collect();
+        if items.is_empty() {
+            return Err(ValidationError::EmptyFiltersAgg);
+        }
+        for (name, _) in &items {
+            validate_agg_field(name)?;
+        }
+        Ok(Self {
+            buckets: items,
+            visibility: AggregateVisibility::Transaction,
+        })
+    }
+
+    /// Sets the [`AggregateVisibility`] used by every bucket in this filters aggregation.
+    #[must_use]
+    pub const fn visibility(mut self, visibility: AggregateVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    /// Builds `(alias, Expr)` projection pairs emitting
+    /// `pdb.agg('{"filter": "*"}') FILTER (WHERE <predicate>)`.
+    pub fn to_select_exprs(&self) -> Result<Vec<(String, Expr)>, ValidationError> {
+        let mut out = Vec::with_capacity(self.buckets.len());
+        for (name, pred) in &self.buckets {
+            let agg_call = match self.visibility {
+                AggregateVisibility::Transaction => "pdb.agg('{\"filter\": \"*\"}')",
+                AggregateVisibility::Raw => "pdb.agg('{\"filter\": \"*\"}', false)",
+                AggregateVisibility::Threshold => "pdb.agg('{\"filter\": \"*\"}', 'threshold')",
+            };
+            let expr =
+                Expr::cust_with_exprs(format!("{agg_call} FILTER (WHERE $1)"), [pred.clone()]);
+            out.push((name.clone(), expr));
+        }
+        Ok(out)
+    }
+}
+
+impl Agg {
+    /// Creates a ParadeDB `filters` bucket aggregation using `pdb.agg(...) FILTER (WHERE ...)`.
+    pub fn filters<I, S>(buckets: I) -> Result<FiltersAgg, ValidationError>
+    where
+        I: IntoIterator<Item = (S, Expr)>,
+        S: Into<String>,
+    {
+        FiltersAgg::new(buckets)
+    }
+}
+
+// --- Typed facet decode structs ---
+
+/// Single bucket in a [`TermsFacet`] response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TermsBucket {
+    /// Bucket term key (string, number, or boolean).
+    pub key: serde_json::Value,
+    /// Number of matching documents in this bucket.
+    pub doc_count: u64,
+}
+
+/// Decoded response for a `terms` facet aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TermsFacet {
+    /// Ordered term buckets.
+    pub buckets: Vec<TermsBucket>,
+    /// Upper bound on document count error across shards/segments.
+    #[serde(default)]
+    pub doc_count_error_upper_bound: Option<u64>,
+    /// Sum of document counts omitted from the returned top buckets.
+    #[serde(default)]
+    pub sum_other_doc_count: Option<u64>,
+}
+
+/// Single bucket in a [`RangeFacet`] response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RangeFacetBucket {
+    /// Optional bucket label.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Inclusive lower bound (`from`).
+    #[serde(default)]
+    pub from: Option<f64>,
+    /// Exclusive upper bound (`to`).
+    #[serde(default)]
+    pub to: Option<f64>,
+    /// Number of matching documents in this range.
+    pub doc_count: u64,
+}
+
+/// Decoded response for a `range` facet aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RangeFacet {
+    /// Range buckets.
+    pub buckets: Vec<RangeFacetBucket>,
+}
+
+/// Single bucket in a [`HistogramFacet`] response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HistogramBucket {
+    /// Numeric bucket key.
+    pub key: f64,
+    /// Document count in this histogram bucket.
+    pub doc_count: u64,
+}
+
+/// Decoded response for a `histogram` facet aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HistogramFacet {
+    /// Histogram buckets.
+    pub buckets: Vec<HistogramBucket>,
+}
+
+/// Single bucket in a [`DateHistogramFacet`] response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DateHistogramBucket {
+    /// Epoch milliseconds or numeric key.
+    pub key: serde_json::Value,
+    /// Formatted ISO-8601 date string when returned by ParadeDB.
+    #[serde(default)]
+    pub key_as_string: Option<String>,
+    /// Document count in this date bucket.
+    pub doc_count: u64,
+}
+
+/// Decoded response for a `date_histogram` facet aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DateHistogramFacet {
+    /// Date histogram buckets.
+    pub buckets: Vec<DateHistogramBucket>,
+}
+
+/// Decoded single-value metric (`avg`, `sum`, `min`, `max`, `value_count`, `filter`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MetricValue {
+    /// Metric value (`None` when the aggregation matched zero documents).
+    pub value: Option<f64>,
+}
+
+/// Decoded response for a `stats` / `extended_stats` metric aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StatsFacet {
+    /// Document count.
+    pub count: u64,
+    /// Minimum value.
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Maximum value.
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Arithmetic mean.
+    #[serde(default)]
+    pub avg: Option<f64>,
+    /// Sum of values.
+    #[serde(default)]
+    pub sum: Option<f64>,
+}
+
+/// Decoded response for a `percentiles` metric aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PercentilesFacet {
+    /// Map of percentile key (e.g. `"50.0"`, `"95.0"`) to value.
+    pub values: std::collections::BTreeMap<String, Option<f64>>,
+}
+
+/// Decoded response for a `cardinality` metric aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CardinalityFacet {
+    /// Approximate distinct value count.
+    pub value: u64,
+}
+
+/// Single hit inside [`TopHitsFacet`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TopHit {
+    /// Sort key values for this hit.
+    #[serde(default)]
+    pub sort: Vec<serde_json::Value>,
+    /// Stored/columnar document fields returned by `top_hits`.
+    #[serde(default)]
+    pub docvalue_fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Decoded response for a `top_hits` aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TopHitsFacet {
+    /// Matching top hits.
+    pub hits: Vec<TopHit>,
+}
+
+/// Named bucket in a [`FiltersFacet`] response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FilterBucket {
+    /// Filter bucket alias.
+    pub name: String,
+    /// Number of matching documents (from `{"value": N}`).
+    pub doc_count: u64,
+}
+
+/// Decoded response for a `filters` bucket aggregation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FiltersFacet {
+    /// Named filter buckets.
+    pub buckets: Vec<FilterBucket>,
+}
+
+/// Typed enum wrapping any decoded ParadeDB facet response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum FacetResult {
+    /// `terms` bucket aggregation.
+    Terms(TermsFacet),
+    /// `range` bucket aggregation.
+    Range(RangeFacet),
+    /// `histogram` bucket aggregation.
+    Histogram(HistogramFacet),
+    /// `date_histogram` bucket aggregation.
+    DateHistogram(DateHistogramFacet),
+    /// `stats` metric aggregation.
+    Stats(StatsFacet),
+    /// `percentiles` metric aggregation.
+    Percentiles(PercentilesFacet),
+    /// `cardinality` metric aggregation.
+    Cardinality(CardinalityFacet),
+    /// `top_hits` aggregation.
+    TopHits(TopHitsFacet),
+    /// `filters` bucket aggregation.
+    Filters(FiltersFacet),
+    /// Single-value metric (`avg`, `sum`, `min`, `max`, `value_count`, `filter`).
+    Metric(MetricValue),
+    /// Fallback raw JSON value.
+    Raw(serde_json::Value),
+}

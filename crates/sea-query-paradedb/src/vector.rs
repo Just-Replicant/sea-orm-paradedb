@@ -52,13 +52,14 @@ pub const MAX_VECTOR_TIEBREAKERS: usize = 4;
 /// Maximum number of `ORDER BY` columns pushed down by ParadeDB field Top-K.
 pub const MAX_FIELD_TOP_K_KEYS: usize = 3;
 
-/// The two valid unfiltered nearest-neighbor (ANN) query shapes in ParadeDB 0.28.3.
+/// The two valid unfiltered nearest-neighbor (ANN) query shapes in ParadeDB 0.28.4+.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum UnfilteredAnnShape {
     /// Shape A: omit `WHERE` entirely, ordering by `distance ASC NULLS LAST, id LIMIT k`.
-    #[default]
     NoWhere,
-    /// Shape B: include `WHERE key @@@ pdb.all()`, ordering by `distance ASC NULLS LAST, id LIMIT k`.
+    /// Shape B (default in 0.3.0): include `WHERE key @@@ pdb.all()`, ordering by
+    /// `distance ASC NULLS LAST, id LIMIT k`, so aggregate and hybrid branches share one shape.
+    #[default]
     PdbAll,
 }
 
@@ -832,4 +833,221 @@ fn split_top_level_commas(clause: &str) -> Vec<&str> {
         }
     }
     parts
+}
+
+/// Wraps a non-correlated scalar [`SelectStatement`] returning a query vector
+/// (e.g. `(SELECT embedding FROM items WHERE id = $1)`).
+///
+/// On `pg_search` 0.28.5+, scalar-subquery vectors are also valid in joins and chunked search.
+#[must_use]
+pub fn scalar_subquery_rhs(subquery: SelectStatement) -> VectorRhs {
+    VectorRhs::Subquery(Box::new(subquery))
+}
+
+/// Rust wrapper for pgvector `halfvec(N)` values with dimension checks and literal formatting.
+///
+/// Note: ParadeDB's ANN pushdown for `halfvec` is gated behind a runtime capability probe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdbHalfVec(pub Vec<f32>);
+
+impl PdbHalfVec {
+    /// Constructs a validated `PdbHalfVec` with an explicit dimension check.
+    pub fn new_checked(values: Vec<f32>, expected_dims: usize) -> Result<Self, ValidationError> {
+        if values.len() != expected_dims {
+            return Err(ValidationError::DimensionMismatch {
+                expected: expected_dims,
+                actual: values.len(),
+            });
+        }
+        let _ = format_and_validate_vector(&values)?;
+        Ok(Self(values))
+    }
+
+    /// Formats as a PostgreSQL `halfvec` literal (`[0.1,0.2,...]`).
+    pub fn to_literal(&self) -> Result<String, ValidationError> {
+        format_and_validate_vector(&self.0)
+    }
+
+    /// Builds a SeaQuery expression `$1::halfvec`.
+    pub fn to_expr(&self) -> Result<Expr, ValidationError> {
+        let lit = self.to_literal()?;
+        Ok(Expr::cust_with_exprs("$1::halfvec", [Expr::val(lit)]))
+    }
+
+    /// Builds `<col> <op> $1::halfvec` for the given [`VectorMetric`].
+    pub fn distance_from<C: IntoColumnRef>(
+        &self,
+        col: C,
+        metric: VectorMetric,
+    ) -> Result<Expr, ValidationError> {
+        let rhs = self.to_expr()?;
+        Ok(Expr::cust_with_exprs(
+            format!("$1 {} $2", metric.operator()),
+            [Expr::col(col), rhs],
+        ))
+    }
+}
+
+/// Rust wrapper for pgvector `sparsevec(N)` values (`{idx:val,...}/dims`, 1-based indices).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdbSparseVec {
+    /// Total vector dimensionality.
+    pub dimensions: usize,
+    /// Non-zero `(1-based index, value)` entries.
+    pub entries: Vec<(usize, f32)>,
+}
+
+impl PdbSparseVec {
+    /// Constructs a validated `PdbSparseVec`.
+    pub fn new(dimensions: usize, entries: Vec<(usize, f32)>) -> Result<Self, ValidationError> {
+        if dimensions == 0 || dimensions > MAX_VECTOR_DIMENSIONS as usize {
+            return Err(ValidationError::InvalidVectorDimensions(
+                u32::try_from(dimensions).unwrap_or(u32::MAX),
+            ));
+        }
+        for &(idx, val) in &entries {
+            if idx == 0 || idx > dimensions {
+                return Err(ValidationError::DimensionMismatch {
+                    expected: dimensions,
+                    actual: idx,
+                });
+            }
+            if !val.is_finite() {
+                return Err(ValidationError::InvalidVectorOrder(format!(
+                    "non-finite sparsevec component at index {idx}: {val}"
+                )));
+            }
+        }
+        Ok(Self {
+            dimensions,
+            entries,
+        })
+    }
+
+    /// Formats as a pgvector `sparsevec` literal (`{1:0.5,3:1.2}/10`).
+    #[must_use]
+    pub fn to_literal(&self) -> String {
+        let inner: Vec<String> = self
+            .entries
+            .iter()
+            .map(|(i, v)| format!("{i}:{v}"))
+            .collect();
+        format!("{{{}}}/{}", inner.join(","), self.dimensions)
+    }
+
+    /// Builds a SeaQuery expression `$1::sparsevec`.
+    #[must_use]
+    pub fn to_expr(&self) -> Expr {
+        Expr::cust_with_exprs("$1::sparsevec", [Expr::val(self.to_literal())])
+    }
+
+    /// Builds `<col> <op> $1::sparsevec` for the given [`VectorMetric`].
+    #[must_use]
+    pub fn distance_from<C: IntoColumnRef>(&self, col: C, metric: VectorMetric) -> Expr {
+        Expr::cust_with_exprs(
+            format!("$1 {} $2", metric.operator()),
+            [Expr::col(col), self.to_expr()],
+        )
+    }
+}
+
+/// Rust wrapper for PostgreSQL / pgvector `bit(N)` binary vector values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdbBitVec(pub String);
+
+impl PdbBitVec {
+    /// Constructs a validated `PdbBitVec` from a string of `'0'` and `'1'` characters.
+    pub fn new(bits: impl Into<String>, expected_dims: usize) -> Result<Self, ValidationError> {
+        let bits = bits.into();
+        if bits.len() != expected_dims {
+            return Err(ValidationError::DimensionMismatch {
+                expected: expected_dims,
+                actual: bits.len(),
+            });
+        }
+        if bits.is_empty() || !bits.bytes().all(|b| b == b'0' || b == b'1') {
+            return Err(ValidationError::InvalidVectorOrder(
+                "bit vector must contain only '0' and '1' characters".to_string(),
+            ));
+        }
+        Ok(Self(bits))
+    }
+
+    /// Returns the raw bit string literal.
+    #[must_use]
+    pub fn to_literal(&self) -> &str {
+        &self.0
+    }
+
+    /// Builds a SeaQuery expression `$1::bit(N)`.
+    #[must_use]
+    pub fn to_expr(&self) -> Expr {
+        Expr::cust_with_exprs(
+            format!("$1::bit({})", self.0.len()),
+            [Expr::val(self.0.clone())],
+        )
+    }
+
+    /// Builds Hamming distance `<col> <~> $1::bit(N)`.
+    #[must_use]
+    pub fn hamming_distance_from<C: IntoColumnRef>(&self, col: C) -> Expr {
+        Expr::cust_with_exprs("$1 <~> $2", [Expr::col(col), self.to_expr()])
+    }
+
+    /// Builds Jaccard distance `<col> <%> $1::bit(N)`.
+    #[must_use]
+    pub fn jaccard_distance_from<C: IntoColumnRef>(&self, col: C) -> Expr {
+        Expr::cust_with_exprs("$1 <%> $2", [Expr::col(col), self.to_expr()])
+    }
+}
+
+/// Parsed metrics from ParadeDB's `EXPLAIN (ANALYZE, VERBOSE)` `Vector Search` group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorExplainMetrics {
+    /// Number of segments searched (if reported).
+    pub segments: Option<u64>,
+    /// Number of clusters probed (if reported).
+    pub clusters_probed: Option<u64>,
+    /// Stop reason reported by adaptive probing (if reported).
+    pub stop_reason: Option<String>,
+    /// Number of rows scored (if reported).
+    pub rows_scored: Option<u64>,
+}
+
+impl VectorExplainMetrics {
+    /// Parses the `Vector Search` lines from an `EXPLAIN (ANALYZE, VERBOSE)` text plan.
+    #[must_use]
+    pub fn parse_from_explain(plan_text: &str) -> Self {
+        let mut out = Self::default();
+        for line in plan_text.lines() {
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("segments") && out.segments.is_none() {
+                out.segments = extract_first_u64_after_colon(trimmed);
+            }
+            if lower.contains("clusters probed") && out.clusters_probed.is_none() {
+                out.clusters_probed = extract_first_u64_after_colon(trimmed);
+            }
+            if lower.contains("stop reason") && out.stop_reason.is_none() {
+                out.stop_reason = trimmed
+                    .split_once(':')
+                    .map(|(_, rhs)| rhs.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if lower.contains("rows scored") && out.rows_scored.is_none() {
+                out.rows_scored = extract_first_u64_after_colon(trimmed);
+            }
+        }
+        out
+    }
+}
+
+fn extract_first_u64_after_colon(line: &str) -> Option<u64> {
+    let (_, rhs) = line.split_once(':')?;
+    let digits: String = rhs
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }

@@ -20,7 +20,7 @@
 //!
 //! let select = mock_items::Entity::find()
 //!     .filter(mock_items::Column::Description.pdb_match_any("running shoes"))
-//!     .pdb_select_score(mock_items::Column::Id, "score")
+//!     .pdb_select_score(mock_items::Column::Id, "score", sea_orm_paradedb::search::ScoreVisibility::PrivateIndex)
 //!     .unwrap()
 //!     .pdb_snippet_as(
 //!         mock_items::Column::Description,
@@ -43,22 +43,28 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Select,
 };
-use sea_query::{Expr, NullOrdering, Order, SelectStatement};
+use sea_query::{Expr, IntoTableRef, JoinType as SqJoinType, NullOrdering, Order, SelectStatement};
 
-use crate::agg::{Agg, AggregateVisibility, validate_select_for_agg};
+use crate::agg::{Agg, AggregateVisibility, FiltersAgg, validate_select_for_agg};
 use crate::column_ext::ParadeDbColumnExt;
 use crate::error::{ParadeDbError, ValidationError};
+use crate::facet::decode_facet;
+use crate::indexing::PartialIndexPredicate;
 use crate::indexing::VectorMetric;
+use crate::join::JoinType;
 use crate::join::{self, JoinPushdown};
+use crate::page::{DEFAULT_MAX_TOP_K_OFFSET, SearchAfter, validate_offset};
 use crate::search::{
-    self, SnippetOptions, SnippetPositionsOptions, SnippetsOptions, validate_result_alias,
-    validate_select_for_score, validate_select_for_snippet, validate_select_limit,
+    self, AutocompleteOptions, BooleanQuery, MultiMatchOptions, ScoreVisibility, SnippetOptions,
+    SnippetPositionsOptions, SnippetsOptions, validate_result_alias, validate_select_for_score,
+    validate_select_for_snippet, validate_select_limit,
 };
 use crate::search_result::{ParadeDbProjection, ParadeDbSearchResult};
 use crate::vector::{
     self, IntoPdbVector, MAX_VECTOR_TIEBREAKERS, UnfilteredAnnShape, validate_field_top_k_keys,
     validate_no_score_and_vector, validate_no_where_vector_distance,
 };
+use serde::de::DeserializeOwned;
 
 /// A SeaORM [`Select`] whose ParadeDB scoring, snippet, and `LIMIT` rules have already
 /// been validated.
@@ -72,6 +78,30 @@ pub struct ParadeDbCheckedSelect<E: EntityTrait> {
 }
 
 impl<E: EntityTrait> ParadeDbCheckedSelect<E> {
+    /// Wraps a SeaORM [`Select`] so fetch methods enforce ParadeDB validation.
+    #[must_use]
+    pub fn new(select: Select<E>) -> Self {
+        Self { select }
+    }
+
+    /// Transforms the inner [`Select`] with an infallible closure.
+    #[must_use]
+    pub fn map(self, f: impl FnOnce(Select<E>) -> Select<E>) -> Self {
+        Self {
+            select: f(self.select),
+        }
+    }
+
+    /// Transforms the inner [`Select`] with a fallible ParadeDB builder closure.
+    pub fn try_map(
+        self,
+        f: impl FnOnce(Select<E>) -> Result<Select<E>, ValidationError>,
+    ) -> Result<Self, ValidationError> {
+        Ok(Self {
+            select: f(self.select)?,
+        })
+    }
+
     /// Returns the validated inner [`Select`].
     #[must_use]
     pub fn into_select(self) -> Select<E> {
@@ -150,7 +180,12 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
     ///
     /// Fails with [`ValidationError::MissingParadeDbPredicate`] if no ParadeDB operator is
     /// present on the query yet (add a search filter or `.pdb_all(key)` first).
-    fn pdb_select_score(self, key: E::Column, alias: &str) -> Result<Self, ValidationError>;
+    fn pdb_select_score(
+        self,
+        key: E::Column,
+        alias: &str,
+        visibility: ScoreVisibility,
+    ) -> Result<Self, ValidationError>;
 
     /// Adds `pdb.explain_score("table"."key") AS "alias"` to the `SELECT` list.
     ///
@@ -171,6 +206,7 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
         self,
         key: E::Column,
         tiebreak: E::Column,
+        limit: u64,
     ) -> Result<Self, ValidationError>;
 
     /// Adds `pdb.snippet("table"."col", ...)` to the `SELECT` list.
@@ -444,6 +480,62 @@ pub trait ParadeDbSelectExt<E: EntityTrait>: Sized {
     where
         C: ConnectionTrait,
         M: FromQueryResult + Send;
+
+    /// Applies `OFFSET` after validating it does not exceed [`DEFAULT_MAX_TOP_K_OFFSET`] (1000).
+    fn pdb_offset_checked(self, offset: u64) -> Result<Self, ValidationError>;
+
+    /// Applies `OFFSET` after validating it does not exceed `max_offset`.
+    fn pdb_offset_with_cap(self, offset: u64, max_offset: u64) -> Result<Self, ValidationError>;
+
+    /// Applies a [`SearchAfter`] keyset pagination `WHERE` predicate that preserves Top-K pushdown.
+    fn pdb_search_after(self, after: &SearchAfter) -> Result<Self, ValidationError>;
+
+    /// Automatically ANDs a partial index's `WHERE` predicate onto this query.
+    fn pdb_partial(self, predicate: &PartialIndexPredicate) -> Self;
+
+    /// Adds a single-level `OR` multi-field search predicate via [`search::multi_match`].
+    fn pdb_multi_match<I>(
+        self,
+        fields: I,
+        text: impl Into<String>,
+        options: MultiMatchOptions,
+    ) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = E::Column>;
+
+    /// Adds an autocomplete predicate via [`search::autocomplete`].
+    fn pdb_autocomplete(
+        self,
+        col: E::Column,
+        prefix: impl Into<String>,
+        options: AutocompleteOptions,
+    ) -> Result<Self, ValidationError>;
+
+    /// Adds a structured [`BooleanQuery`] (`must` / `should` / `must_not`) predicate.
+    fn pdb_boolean(self, query: BooleanQuery) -> Result<Self, ValidationError>;
+
+    /// Projects all `pdb.agg(...) FILTER (WHERE ...)` buckets from a [`FiltersAgg`].
+    fn pdb_filters_agg(self, filters: &FiltersAgg) -> Result<Self, ValidationError>;
+
+    /// Executes this aggregate query and decodes the facet column `alias` into a typed facet struct `T`.
+    fn pdb_facets<C, T>(
+        self,
+        db: &C,
+        alias: &str,
+    ) -> impl std::future::Future<Output = Result<Option<T>, ParadeDbError>> + Send
+    where
+        C: ConnectionTrait + Sync,
+        T: DeserializeOwned + Send;
+
+    /// Emits a SQL `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`) with an explicit `LIMIT`
+    /// so ParadeDB join pushdown requirements are satisfied.
+    fn pdb_join(
+        self,
+        join_type: JoinType,
+        target_table: impl IntoTableRef,
+        on_expr: Expr,
+        limit: u64,
+    ) -> Result<Self, ValidationError>;
 }
 
 fn ensure_score_ready<E: EntityTrait>(
@@ -471,9 +563,14 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         self.filter(key.pdb_search(search::all()))
     }
 
-    fn pdb_select_score(mut self, key: E::Column, alias: &str) -> Result<Self, ValidationError> {
+    fn pdb_select_score(
+        mut self,
+        key: E::Column,
+        alias: &str,
+        visibility: ScoreVisibility,
+    ) -> Result<Self, ValidationError> {
+        let expr = search::score_with_visibility((key.entity_name(), key), visibility)?;
         ensure_score_ready(&mut self, Some(alias))?;
-        let expr = search::score((key.entity_name(), key));
         Ok(self.expr_as(expr, alias))
     }
 
@@ -496,11 +593,18 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         mut self,
         key: E::Column,
         tiebreak: E::Column,
+        limit: u64,
     ) -> Result<Self, ValidationError> {
+        if limit == 0 {
+            return Err(ValidationError::MissingLimit {
+                context: "pdb_order_by_score_desc_with_tiebreak requires limit >= 1",
+            });
+        }
         ensure_score_ready(&mut self, None)?;
         Ok(self
             .order_by_desc(search::score((key.entity_name(), key)))
-            .order_by_asc(tiebreak))
+            .order_by_asc(tiebreak)
+            .limit(limit))
     }
 
     fn pdb_snippet(
@@ -595,7 +699,7 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
             validate_no_score_and_vector(QuerySelect::query(&mut self))?;
         }
         if let Some(alias) = R::pdb_score_alias() {
-            self = self.pdb_select_score(key, alias)?;
+            self = self.pdb_select_score(key, alias, projection.score_visibility)?;
         }
         if let Some(alias) = R::pdb_explain_score_alias() {
             self = self.pdb_select_explain_score(key, alias)?;
@@ -882,5 +986,101 @@ impl<E: EntityTrait> ParadeDbSelectExt<E> for Select<E> {
         M: FromQueryResult + Send,
     {
         self.pdb_checked()?.into_model_one(db).await
+    }
+
+    fn pdb_offset_checked(self, offset: u64) -> Result<Self, ValidationError> {
+        self.pdb_offset_with_cap(offset, DEFAULT_MAX_TOP_K_OFFSET)
+    }
+
+    fn pdb_offset_with_cap(self, offset: u64, max_offset: u64) -> Result<Self, ValidationError> {
+        validate_offset(offset, max_offset)?;
+        Ok(self.offset(offset))
+    }
+
+    fn pdb_search_after(self, after: &SearchAfter) -> Result<Self, ValidationError> {
+        let pred = after.to_expr()?;
+        Ok(self.filter(pred))
+    }
+
+    fn pdb_partial(self, predicate: &PartialIndexPredicate) -> Self {
+        self.filter(predicate.condition())
+    }
+
+    fn pdb_multi_match<I>(
+        self,
+        fields: I,
+        text: impl Into<String>,
+        options: MultiMatchOptions,
+    ) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = E::Column>,
+    {
+        let cols: Vec<_> = fields.into_iter().map(|c| (c.entity_name(), c)).collect();
+        let pred = search::multi_match(cols, text, options)?;
+        Ok(self.filter(pred))
+    }
+
+    fn pdb_autocomplete(
+        self,
+        col: E::Column,
+        prefix: impl Into<String>,
+        options: AutocompleteOptions,
+    ) -> Result<Self, ValidationError> {
+        let pred = search::autocomplete((col.entity_name(), col), prefix, options)?;
+        Ok(self.filter(pred))
+    }
+
+    fn pdb_boolean(self, query: BooleanQuery) -> Result<Self, ValidationError> {
+        let pred = query.build()?;
+        Ok(self.filter(pred))
+    }
+
+    fn pdb_filters_agg(mut self, filters: &FiltersAgg) -> Result<Self, ValidationError> {
+        for (alias, expr) in filters.to_select_exprs()? {
+            validate_result_alias(&alias)?;
+            self = self.expr_as(expr, alias);
+        }
+        Ok(self)
+    }
+
+    async fn pdb_facets<C, T>(self, db: &C, alias: &str) -> Result<Option<T>, ParadeDbError>
+    where
+        C: ConnectionTrait + Sync,
+        T: DeserializeOwned + Send,
+    {
+        let row = self.into_json().one(db).await?;
+        let Some(obj) = row else {
+            return Ok(None);
+        };
+        let Some(val) = obj.get(alias) else {
+            return Ok(None);
+        };
+        decode_facet(val).map(Some)
+    }
+
+    fn pdb_join(
+        mut self,
+        join_type: JoinType,
+        target_table: impl IntoTableRef,
+        on_expr: Expr,
+        limit: u64,
+    ) -> Result<Self, ValidationError> {
+        if limit == 0 {
+            return Err(ValidationError::MissingLimit {
+                context: "pdb_join requires limit >= 1",
+            });
+        }
+        let sq_join = match join_type {
+            JoinType::Inner => SqJoinType::InnerJoin,
+            JoinType::Left => SqJoinType::LeftJoin,
+            JoinType::Right => SqJoinType::RightJoin,
+            JoinType::Full => SqJoinType::FullOuterJoin,
+            JoinType::Cross => SqJoinType::CrossJoin,
+            JoinType::Semi | JoinType::Anti => {
+                return Err(ValidationError::InvalidJoinConfig("use join::semi_in / semi_exists / anti_not_in / anti_not_exists for semi and anti joins".to_string()));
+            }
+        };
+        QuerySelect::query(&mut self).join(sq_join, target_table, on_expr);
+        Ok(self.limit(limit))
     }
 }

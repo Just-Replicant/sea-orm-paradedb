@@ -1,0 +1,5 @@
+error: cannot combine #[paradedb(literal)] and #[paradedb(tokenizer = ...)]
+ --> tests/ui/literal_and_tokenizer.rs:9:5
+  |
+9 |     title: String,
+  |     ^^^^^

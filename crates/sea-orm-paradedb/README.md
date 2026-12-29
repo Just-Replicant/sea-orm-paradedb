@@ -1,18 +1,18 @@
 # sea-orm-paradedb
 
-ParadeDB (`pg_search` 0.28.1+, targeting 0.28.3) integration for SeaORM 2.0.
+ParadeDB (`pg_search` 0.28.4+, targeting 0.28.4) integration for SeaORM 2.0.
 
 Re-exports the SQL AST, tokenizers, index/synonym DDL, lexical search, scoring, snippets, facets/aggregates, vector ANN, hybrid RRF, join pushdown, and diagnostics from [`sea-query-paradedb`](https://docs.rs/sea-query-paradedb), and adds ergonomic SeaORM 2.0 extension traits (`ParadeDbColumnExt`, `ParadeDbEntityExt`, `ParadeDbSelectExt`, `ParadeDbSchemaManagerExt`), async diagnostics, and optional `#[derive(ParadeDbSearchResult)]`.
 
 - **MSRV**: Rust `1.94` (Edition 2024)
-- **PostgreSQL / ParadeDB**: PG 15–19 with `pg_search` `0.28.1+`
+- **PostgreSQL / ParadeDB**: PG 15–19 with `pg_search` `0.28.4+`
 
 ## Installation
 
 ```toml
 [dependencies]
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-sea-orm-paradedb = { version = "0.2", features = ["macros"] }
+sea-orm-paradedb = { version = "0.3", features = ["macros"] }
 ```
 
 Pick the TLS stack on `sea-orm` (`runtime-tokio-rustls` or `runtime-tokio-native-tls`). This crate never pulls a TLS stack into your dependency graph.
@@ -60,7 +60,7 @@ Combine BM25 lexical ranking and vector ANN ranking via `Entity::pdb_rrf()` (or 
 
 Use `join::JoinPushdown`, `join::require_limit`, `join::score_sum`, and `join::outer_score_sum` (or `Select::pdb_join_require_limit` / `Select::pdb_join_validate`) to build and validate row-returning Top-K joins:
 
-- Accepts either a ParadeDB lexical search predicate (every scored table must carry its own predicate) or, per ParadeDB 0.28.3 join pushdown docs, a vector distance `ORDER BY` (`ASC NULLS LAST`) on `INNER` or `SEMI` joins.
+- Accepts either a ParadeDB lexical search predicate (every scored table must carry its own predicate) or, per ParadeDB 0.28.4+ join pushdown docs, a vector distance `ORDER BY` (`ASC NULLS LAST`) on `INNER` or `SEMI` joins.
 - Enforces a top-level `LIMIT` for row-returning joins (aggregate-only joins may omit `LIMIT`).
 
 ## Diagnostics and `EXPLAIN` pushdown

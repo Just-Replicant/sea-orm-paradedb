@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query};
 use sea_query_paradedb::expr::ParadeDbExpr;
 use sea_query_paradedb::scoring::{self, SnippetOptions};

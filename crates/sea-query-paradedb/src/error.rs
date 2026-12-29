@@ -2,10 +2,13 @@
 //!
 //! ```
 //! use sea_query_paradedb::error::ValidationError;
-//! use sea_query_paradedb::search;
+//! use sea_query_paradedb::tokenizer::{SimpleOptions, Tokenizer};
 //!
-//! let err = search::parse("", Default::default()).unwrap_err();
-//! assert_eq!(err, ValidationError::EmptyParseQuery);
+//! let tok = Tokenizer::simple(SimpleOptions::default().alias("1bad"));
+//! assert!(matches!(
+//!     tok.to_sql_cast(),
+//!     Err(ValidationError::InvalidAlias(_))
+//! ));
 //! ```
 
 use thiserror::Error;
@@ -366,7 +369,7 @@ pub enum ValidationError {
 
     /// Mixing `pdb.score()` / `pdb.explain_score()` with a vector distance `ORDER BY` is unsupported.
     #[error(
-        "combining pdb.score() with a vector distance ORDER BY is unsupported in ParadeDB 0.28.3 and falls back to a Postgres sort; use hybrid::rrf() instead"
+        "combining pdb.score() with a vector distance ORDER BY is unsupported in ParadeDB 0.28.4+ and falls back to a Postgres sort; use hybrid::rrf() instead"
     )]
     ScoreAndVectorOrderUnsupported,
 
@@ -428,4 +431,82 @@ pub enum ValidationError {
         /// Table owning the mismatched tiebreaker column.
         tiebreak_table: String,
     },
+
+    /// A `pdb.json_dynamic` rule or rule ordering was invalid.
+    #[error("invalid pdb.json_dynamic rule: {0}")]
+    InvalidJsonDynamicRule(String),
+
+    /// `ScoreVisibility::Omit` was requested, so `pdb.score()` was intentionally omitted.
+    #[error("pdb.score() was omitted because ScoreVisibility::Omit was selected")]
+    ScoreOmittedByVisibility,
+
+    /// An `OFFSET` exceeded the configured Top-K offset cap (default 1,000); use keyset `SearchAfter` instead.
+    #[error(
+        "OFFSET {offset} exceeds Top-K cap {max}; use keyset pagination (SearchAfter) for deep paging"
+    )]
+    OffsetExceedsCap {
+        /// Requested offset.
+        offset: u64,
+        /// Maximum permitted offset.
+        max: u64,
+    },
+
+    /// `multi_match` was called with an empty field list.
+    #[error("multi_match requires at least one field")]
+    EmptyMultiMatchFields,
+
+    /// `boolean` query had no `must`, `should`, `must_not`, or `filter` clauses.
+    #[error("boolean query requires at least one clause")]
+    EmptyBooleanQuery,
+
+    /// `UNION ALL` was attempted for multi-field search where a single `OR` is required.
+    #[error("UNION ALL is not allowed for multi-field search; use OR / multi_match instead")]
+    UnionAllMultiFieldNotAllowed,
+
+    /// `FiltersAgg` was built with no named filter buckets.
+    #[error("filters aggregation requires at least one named filter bucket")]
+    EmptyFiltersAgg,
+
+    /// An optional vector type (`halfvec`, `sparsevec`, `bit`) is not supported by the connected server.
+    #[error("vector type {vector_type} is not supported on pg_search {server_version}")]
+    UnsupportedVectorType {
+        /// Vector type name.
+        vector_type: String,
+        /// Connected pg_search version.
+        server_version: String,
+    },
+
+    /// Vector dimensions did not match the expected column dimension.
+    #[error("vector dimension mismatch: expected {expected}, got {actual}")]
+    DimensionMismatch {
+        /// Expected vector dimension.
+        expected: usize,
+        /// Actual vector dimension.
+        actual: usize,
+    },
+
+    /// Keyset `SearchAfter` configuration was empty or invalid.
+    #[error("invalid SearchAfter keyset configuration: {0}")]
+    InvalidSearchAfter(String),
+
+    /// `case_order_union_all` received an empty list of ordered key values.
+    #[error("case_order_union_all requires at least one key value")]
+    EmptyCaseOrderValues,
+
+    /// A ParadeDB GUC value failed validation.
+    #[error("invalid value {value:?} for GUC {guc}")]
+    InvalidGucValue {
+        /// GUC name.
+        guc: String,
+        /// Invalid value.
+        value: String,
+    },
+
+    /// A SQL identifier was empty or contained invalid characters.
+    #[error("invalid SQL identifier: {0}")]
+    InvalidIdentifier(String),
+
+    /// A chunked search (`ChunkSearchBuilder`) configuration was invalid.
+    #[error("invalid chunk search configuration: {0}")]
+    InvalidChunkSearchConfig(String),
 }

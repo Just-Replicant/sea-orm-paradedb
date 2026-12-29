@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 use insta::assert_snapshot;
 use sea_query::{Expr, Iden, PostgresQueryBuilder, Query, Value};
 use sea_query_paradedb::ValidationError;

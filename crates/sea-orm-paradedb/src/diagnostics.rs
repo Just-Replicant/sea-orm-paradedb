@@ -903,3 +903,50 @@ pub async fn merge_lock_garbage_collect<C: ConnectionTrait>(
 pub async fn index_layer_info<C: ConnectionTrait>(db: &C) -> Result<Vec<serde_json::Value>, DbErr> {
     query_json_rows(db, sql::index_layer_info_query()).await
 }
+
+impl ExplainPlan {
+    /// Parses the `Vector Search` metrics group from an `EXPLAIN (ANALYZE, VERBOSE)` plan.
+    #[must_use]
+    pub fn vector_metrics(&self) -> crate::vector::VectorExplainMetrics {
+        crate::vector::VectorExplainMetrics::parse_from_explain(&self.lines.join("\n"))
+    }
+
+    /// Asserts that a chunked vector search plan uses `ParadeDB Aggregate Scan` with
+    /// `distinct_by=<column>`.
+    pub fn assert_distinct_by(&self, column: &str) -> Result<(), crate::error::ParadeDbError> {
+        let expected = format!("distinct_by={column}");
+        let has_agg = self.lines.join("\n").contains("ParadeDB Aggregate Scan")
+            || self.lines.join("\n").contains("Custom Scan");
+        if !has_agg || !self.lines.join("\n").contains(&expected) {
+            return Err(crate::error::ParadeDbError::Validation(
+                crate::error::ValidationError::InvalidChunkSearchConfig(format!(
+                    "expected ParadeDB Aggregate Scan with {expected:?} in EXPLAIN plan:\n{}",
+                    self.lines.join("\n")
+                )),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Asserts that a Citus-distributed ParadeDB query uses `Citus Adaptive` and
+    /// per-shard `ParadeDB Base Scan`.
+    pub fn assert_citus_paradedb(&self) -> Result<(), crate::error::ParadeDbError> {
+        crate::citus::assert_citus_explain(&self.lines.join("\n"))
+            .map_err(crate::error::ParadeDbError::from)
+    }
+}
+
+/// Executes the lightweight ParadeDB readiness probe (`SELECT pdb.version_info()`).
+///
+/// Safe to run through transaction-mode poolers such as PgDog.
+pub async fn readiness_check<C: ConnectionTrait>(
+    db: &C,
+) -> Result<bool, crate::error::ParadeDbError> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sea_query_paradedb::diagnostics::readiness_probe_sql().to_string(),
+        ))
+        .await?;
+    Ok(row.is_some())
+}

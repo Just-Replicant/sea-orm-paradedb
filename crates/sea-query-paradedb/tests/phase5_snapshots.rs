@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 use sea_query::{
     Alias, Expr, ExprTrait, IntoColumnRef, NullOrdering, Order, PostgresQueryBuilder, Query,
 };

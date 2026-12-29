@@ -59,9 +59,25 @@ jobs:
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace --all-features --doc
       - run: cargo test -p sea-query-paradedb --all-features
+      - run: cargo test -p sea-query-paradedb --no-default-features --features sea-query-0-32
+      - run: cargo test -p sea-orm-1-paradedb --all-features
       - run: cargo build --workspace --all-features --examples
       - run: cargo run -p sea-orm-paradedb --example mock_items_search --all-features
       - run: cargo run -p sea-orm-paradedb --example facets_vector_hybrid --all-features
+      - run: cargo run -p sea-orm-paradedb --example chunked_search --all-features
+      - run: cargo run -p sea-orm-paradedb --example autocomplete --all-features
+      - run: cargo run -p sea-orm-paradedb --example rebuild_index --all-features
+      - run: cargo run -p sea-orm-paradedb --example citus_search --all-features
+      - run: cargo run -p sea-orm-1-paradedb --example sea_orm_1_search
+
+  windows-unit:
+    name: Windows unit tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features
 
   feature-powerset:
     name: feature powerset
@@ -74,6 +90,7 @@ jobs:
       - run: cargo hack check -p sea-query-paradedb --feature-powerset --depth 2
       - run: cargo hack check -p sea-orm-paradedb-macros --feature-powerset --depth 2
       - run: cargo hack check -p sea-orm-paradedb --feature-powerset --depth 2
+      - run: cargo hack check -p sea-orm-1-paradedb --feature-powerset --depth 2
 
   publish-dry-run:
     name: publish dry-run
@@ -122,7 +139,7 @@ jobs:
     timeout-minutes: 45
     services:
       paradedb:
-        image: paradedb/paradedb:0.28.3-pg17
+        image: paradedb/paradedb:0.28.4-pg17
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -139,7 +156,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94
       - uses: Swatinem/rust-cache@v2
       - name: Record ParadeDB image digest
-        run: docker image inspect paradedb/paradedb:0.28.3-pg17 --format '{{index .RepoDigests 0}}'
+        run: docker image inspect paradedb/paradedb:0.28.4-pg17 --format '{{index .RepoDigests 0}}'
       - name: Run live ParadeDB tests
         env:
           PARADEDB_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres

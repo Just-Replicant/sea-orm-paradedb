@@ -1,3 +1,5 @@
+#![cfg(feature = "sea-query-1")]
+
 use insta::assert_snapshot;
 use sea_query::{Alias, Expr, ExprTrait, Iden};
 use sea_query_paradedb::ValidationError;
@@ -486,7 +488,8 @@ fn validation_errors_are_enforced() {
         Err(ValidationError::InvalidMutableSegmentRows(0))
     );
     assert!(!sea_query_paradedb::pg_search_version_meets_floor("0.28.0"));
-    assert!(sea_query_paradedb::pg_search_version_meets_floor("0.28.3"));
+    assert!(!sea_query_paradedb::pg_search_version_meets_floor("0.28.3"));
+    assert!(sea_query_paradedb::pg_search_version_meets_floor("0.28.4"));
 }
 
 #[test]

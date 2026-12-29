@@ -14,7 +14,7 @@ semver_check_features = [[], ["default"]]
 [[package]]
 name = "sea-query-paradedb"
 changelog_path = "CHANGELOG.md"
-semver_check_features = [[], ["default"], ["vector"]]
+semver_check_features = [[], ["default"], ["vector"], ["native-range"]]
 
 [[package]]
 name = "sea-orm-paradedb-macros"
@@ -25,3 +25,8 @@ name = "sea-orm-paradedb"
 changelog_path = "CHANGELOG.md"
 changelog_include = ["sea-query-paradedb", "sea-orm-paradedb-macros"]
 semver_check_features = [[], ["default"], ["runtime", "migration", "vector", "macros"]]
+
+[[package]]
+name = "sea-orm-1-paradedb"
+changelog_path = "CHANGELOG.md"
+semver_check_features = [[], ["default"]]

@@ -77,6 +77,11 @@ pub enum RrfBranchKind {
         /// Query vector RHS.
         rhs: VectorRhs,
     },
+    /// Recency Top-K branch ordered by an indexed timestamp column `DESC NULLS LAST`.
+    Recency {
+        /// Indexed timestamp column.
+        timestamp_col: ColumnRef,
+    },
 }
 
 /// A single ranked candidate branch inside [`RrfBuilder`].
@@ -95,6 +100,20 @@ impl RrfBranch {
     pub fn bm25() -> Self {
         Self {
             kind: RrfBranchKind::Bm25 { score_key: None },
+            filters: Vec::new(),
+            tiebreakers: Vec::new(),
+            limit: None,
+            weight: 1.0,
+        }
+    }
+
+    /// Starts a recency Top-K branch ordered by an indexed timestamp column `DESC NULLS LAST`.
+    #[must_use]
+    pub fn recency(timestamp_col: impl IntoColumnRef) -> Self {
+        Self {
+            kind: RrfBranchKind::Recency {
+                timestamp_col: timestamp_col.into_column_ref(),
+            },
             filters: Vec::new(),
             tiebreakers: Vec::new(),
             limit: None,
@@ -426,6 +445,23 @@ impl RrfBuilder {
                         branch_select.order_by(tb, Order::Asc);
                     }
                 }
+                RrfBranchKind::Recency { timestamp_col } => {
+                    if !select_has_paradedb_predicate(&branch_select) {
+                        branch_select.and_where(Expr::col(key.clone()).pdb_search(search::all()));
+                    }
+                    let ts_expr = Expr::col(timestamp_col);
+                    let rank_expr =
+                        build_rank_over_expr(ts_expr.clone(), "DESC NULLS LAST", &tiebreakers);
+                    branch_select.expr_as(rank_expr, Alias::new("rank"));
+                    branch_select.order_by_expr_with_nulls(
+                        ts_expr,
+                        Order::Desc,
+                        NullOrdering::Last,
+                    );
+                    for tb in tiebreakers {
+                        branch_select.order_by(tb, Order::Asc);
+                    }
+                }
                 RrfBranchKind::Vector {
                     column,
                     metric,
@@ -646,6 +682,303 @@ fn shift_pg_placeholders(sql: &str, offset: usize) -> String {
             }
         }
         out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Score normalization method used by [`LinearFusionBuilder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Normalization {
+    /// Min-max normalization into `[0.0, 1.0]` per branch.
+    #[default]
+    MinMax,
+    /// Z-score standardization `(x - avg) / NULLIF(stddev_pop, 0)` per branch.
+    ZScore,
+}
+
+/// Starts a new [`LinearFusionBuilder`] combining normalized BM25 and vector
+/// distance (or recency) branches with a weighted sum.
+#[must_use]
+pub fn linear() -> LinearFusionBuilder {
+    LinearFusionBuilder::new()
+}
+
+/// Hybrid search linear score fusion CTE builder.
+///
+/// Normalizes each branch's raw score (min-max or z-score; inverting vector distances
+/// so closer neighbors receive higher scores) and combines them via a weighted sum.
+/// Every branch retains its own Top-K `ORDER BY ... LIMIT` so `EXPLAIN` shows
+/// `TopKScanExecState` on every branch.
+#[derive(Debug, Clone, Default)]
+pub struct LinearFusionBuilder {
+    table: Option<TableRef>,
+    key: Option<ColumnRef>,
+    columns: Vec<ColumnRef>,
+    shared_filters: Vec<Expr>,
+    branches: Vec<(String, RrfBranch)>,
+    normalization: Normalization,
+    score_alias: Option<String>,
+    limit: Option<u64>,
+}
+
+impl LinearFusionBuilder {
+    /// Creates a new linear fusion builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the target table.
+    #[must_use]
+    pub fn from(mut self, table: impl IntoTableRef) -> Self {
+        self.table = Some(table.into_table_ref());
+        self
+    }
+
+    /// Sets the unique key column used to join branches.
+    #[must_use]
+    pub fn key(mut self, key: impl IntoColumnRef) -> Self {
+        self.key = Some(key.into_column_ref());
+        self
+    }
+
+    /// Appends a column to project on the final outer `SELECT`.
+    #[must_use]
+    pub fn column(mut self, col: impl IntoColumnRef) -> Self {
+        self.columns.push(col.into_column_ref());
+        self
+    }
+
+    /// Appends an eligibility filter shared across every branch.
+    #[must_use]
+    pub fn shared_filter(mut self, predicate: Expr) -> Self {
+        self.shared_filters.push(predicate);
+        self
+    }
+
+    /// Selects the per-branch score [`Normalization`] strategy (default: [`Normalization::MinMax`]).
+    #[must_use]
+    pub const fn normalization(mut self, normalization: Normalization) -> Self {
+        self.normalization = normalization;
+        self
+    }
+
+    /// Sets the final fused score column alias (default: `linear_score`).
+    #[must_use]
+    pub fn score_alias(mut self, alias: impl Into<String>) -> Self {
+        self.score_alias = Some(alias.into());
+        self
+    }
+
+    /// Adds a named lexical text branch (`bm25`).
+    #[must_use]
+    pub fn text(self, branch: RrfBranch) -> Self {
+        self.branch("bm25", branch)
+    }
+
+    /// Adds a named vector branch (`semantic`).
+    #[must_use]
+    pub fn vector(self, branch: RrfBranch) -> Self {
+        self.branch("semantic", branch)
+    }
+
+    /// Adds an arbitrary named branch (BM25, vector, or recency).
+    #[must_use]
+    pub fn branch(mut self, name: impl Into<String>, branch: RrfBranch) -> Self {
+        self.branches.push((name.into(), branch));
+        self
+    }
+
+    /// Sets the final outer `LIMIT` (required, must be >= 1).
+    #[must_use]
+    pub const fn limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Builds the parameterized PostgreSQL CTE query `(sql, values)`.
+    pub fn build_sql(self) -> Result<(String, Values), ValidationError> {
+        let table = self
+            .table
+            .ok_or_else(|| ValidationError::InvalidRrfConfig("missing FROM table".into()))?;
+        let key = self
+            .key
+            .ok_or_else(|| ValidationError::InvalidRrfConfig("missing key column".into()))?;
+        let limit = self.limit.filter(|&l| l > 0).ok_or_else(|| {
+            ValidationError::InvalidRrfConfig("linear fusion requires limit >= 1".into())
+        })?;
+        if self.branches.len() < 2 {
+            return Err(ValidationError::InvalidRrfConfig(
+                "linear fusion requires at least two branches".into(),
+            ));
+        }
+        let score_alias = self
+            .score_alias
+            .unwrap_or_else(|| "linear_score".to_string());
+        validate_alias(&score_alias)?;
+
+        let mut all_values = Values(Vec::new());
+        let mut cte_parts = Vec::with_capacity(self.branches.len() * 2 + 1);
+        let mut union_parts = Vec::with_capacity(self.branches.len());
+
+        for (name, branch) in self.branches {
+            validate_alias(&name)?;
+            if !branch.weight.is_finite() || branch.weight <= 0.0 {
+                return Err(ValidationError::InvalidRrfConfig(format!(
+                    "branch {name:?} weight must be finite and > 0.0, got {}",
+                    branch.weight
+                )));
+            }
+            let branch_limit = branch.limit.filter(|&l| l > 0).ok_or_else(|| {
+                ValidationError::InvalidRrfConfig(format!("branch {name:?} requires limit >= 1"))
+            })?;
+
+            let mut sel = Query::select();
+            sel.column(key.clone());
+            let (raw_expr, invert_distance) = match &branch.kind {
+                RrfBranchKind::Bm25 { score_key } => {
+                    let sk = score_key.clone().unwrap_or_else(|| key.clone());
+                    (scoring::score(sk), false)
+                }
+                RrfBranchKind::Vector {
+                    column,
+                    metric,
+                    rhs,
+                } => {
+                    let dist =
+                        vector::distance_expr(Expr::col(column.clone()), *metric, rhs.clone())?;
+                    (dist, true)
+                }
+                RrfBranchKind::Recency { timestamp_col } => (
+                    Expr::cust_with_exprs(
+                        "EXTRACT(EPOCH FROM $1)::double precision",
+                        [Expr::col(timestamp_col.clone())],
+                    ),
+                    false,
+                ),
+            };
+            sel.expr_as(raw_expr.clone(), Alias::new("raw_score"))
+                .from(table.clone());
+
+            for f in &self.shared_filters {
+                sel.and_where(f.clone());
+            }
+            for f in &branch.filters {
+                sel.and_where(f.clone());
+            }
+            if !select_has_paradedb_predicate(&sel) {
+                sel.and_where(Expr::col(key.clone()).pdb_search(search::all()));
+            }
+
+            match &branch.kind {
+                RrfBranchKind::Bm25 { .. } => {
+                    sel.order_by_expr(raw_expr, Order::Desc);
+                }
+                RrfBranchKind::Vector { .. } => {
+                    sel.order_by_expr_with_nulls(raw_expr, Order::Asc, NullOrdering::Last);
+                }
+                RrfBranchKind::Recency { timestamp_col } => {
+                    sel.order_by_expr_with_nulls(
+                        Expr::col(timestamp_col.clone()),
+                        Order::Desc,
+                        NullOrdering::Last,
+                    );
+                }
+            }
+            for tb in &branch.tiebreakers {
+                sel.order_by(tb.clone(), Order::Asc);
+            }
+            sel.limit(branch_limit);
+
+            let (branch_sql, branch_vals) = sel.build(PostgresQueryBuilder);
+            let shifted = shift_sql_placeholders(&branch_sql, all_values.0.len());
+            all_values.0.extend(branch_vals.0);
+            cte_parts.push(format!("\"{name}_raw\" AS ({shifted})"));
+
+            let key_sql = render_col_name(&key);
+            let norm_expr = match (self.normalization, invert_distance) {
+                (Normalization::MinMax, false) => {
+                    "COALESCE((raw_score - MIN(raw_score) OVER ()) / NULLIF(MAX(raw_score) OVER () - MIN(raw_score) OVER (), 0), 1.0)"
+                }
+                (Normalization::MinMax, true) => {
+                    "COALESCE((MAX(raw_score) OVER () - raw_score) / NULLIF(MAX(raw_score) OVER () - MIN(raw_score) OVER (), 0), 1.0)"
+                }
+                (Normalization::ZScore, false) => {
+                    "COALESCE((raw_score - AVG(raw_score) OVER ()) / NULLIF(STDDEV_POP(raw_score) OVER (), 0), 0.0)"
+                }
+                (Normalization::ZScore, true) => {
+                    "COALESCE((AVG(raw_score) OVER () - raw_score) / NULLIF(STDDEV_POP(raw_score) OVER (), 0), 0.0)"
+                }
+            };
+            let w = format_f64(branch.weight);
+            cte_parts.push(format!("\"{name}_norm\" AS (SELECT {key_sql} AS _key, ({w} * ({norm_expr})) AS weighted_score FROM \"{name}_raw\")"));
+            union_parts.push(format!("SELECT _key, weighted_score FROM \"{name}_norm\""));
+        }
+
+        cte_parts.push(format!(
+            "\"_pdb_linear_fused\" AS (SELECT _key, SUM(weighted_score) AS \"{score_alias}\" FROM ({}) AS _u GROUP BY _key)",
+            union_parts.join(" UNION ALL ")
+        ));
+
+        let table_sql = crate::indexing::render_table_ref(&table);
+        let key_sql = render_col_name(&key);
+        let mut proj = vec![format!("_t.{key_sql}")];
+        for col in &self.columns {
+            proj.push(format!("_t.{}", render_col_name(col)));
+        }
+        proj.push(format!("_f.\"{score_alias}\""));
+
+        let sql = format!(
+            "WITH {} SELECT {} FROM \"_pdb_linear_fused\" AS _f JOIN {table_sql} AS _t ON _t.{key_sql} = _f._key ORDER BY _f.\"{score_alias}\" DESC, _t.{key_sql} ASC LIMIT {limit}",
+            cte_parts.join(", "),
+            proj.join(", ")
+        );
+        Ok((sql, all_values))
+    }
+}
+
+fn render_col_name(col: &ColumnRef) -> String {
+    let (s, _) = Query::select()
+        .column(col.clone())
+        .build(PostgresQueryBuilder);
+    s.strip_prefix("SELECT ").unwrap_or(&s).to_string()
+}
+
+fn shift_sql_placeholders(sql: &str, offset: usize) -> String {
+    if offset == 0 {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + 16);
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            if in_single && i < bytes.len() && bytes[i] == b'\'' {
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(n) = sql[start..end].parse::<usize>() {
+                out.push('$');
+                out.push_str(&(n + offset).to_string());
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
         i += 1;
     }
     out

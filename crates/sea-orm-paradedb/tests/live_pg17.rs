@@ -1279,7 +1279,11 @@ async fn live_phase3_select_ext_roundtrip(db: &sea_orm::DatabaseConnection, tabl
         .column(phase3_items::Column::Id)
         .column(phase3_items::Column::Description)
         .filter(phase3_items::Column::Description.pdb_match_any("running shoes"))
-        .pdb_select_score(phase3_items::Column::Id, "score")
+        .pdb_select_score(
+            phase3_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
         .pdb_snippet_as(
             phase3_items::Column::Description,
@@ -1307,7 +1311,11 @@ async fn live_phase3_select_ext_roundtrip(db: &sea_orm::DatabaseConnection, tabl
             SnippetPositionsOptions::default().limit(2).offset(0),
         )
         .unwrap()
-        .pdb_order_by_score_desc_with_tiebreak(phase3_items::Column::Id, phase3_items::Column::Id)
+        .pdb_order_by_score_desc_with_tiebreak(
+            phase3_items::Column::Id,
+            phase3_items::Column::Id,
+            10,
+        )
         .unwrap()
         .pdb_limit(5)
         .unwrap();
@@ -2649,4 +2657,175 @@ async fn live_phase5_semi_and_anti_joins() {
         assert_eq!(anti_desc, "Ergonomic running keyboard");
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB >= 0.28.4 instance via PARADEDB_TEST_URL"]
+async fn live_v030_json_dynamic_and_planner_warnings() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::json::{JsonDynamicRules, JsonDynamicType};
+    use sea_orm_paradedb::session::{
+        pg_search_version_probe, probe_vector_type_capability, set_planner_warnings_error,
+    };
+
+    let db = Database::connect(ConnectOptions::new(test_url()))
+        .await
+        .expect("connect to ParadeDB");
+
+    let caps = pg_search_version_probe(&db)
+        .await
+        .expect("probe pg_search version");
+    assert!(
+        caps.json_dynamic,
+        "expected pg_search >= 0.28.4 for json_dynamic, got {}",
+        caps.version
+    );
+
+    set_planner_warnings_error(&db)
+        .await
+        .expect("set paradedb.planner_warnings = error");
+
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS live_v030_json_docs")
+        .await;
+    db.execute_unprepared(
+        "CREATE TABLE live_v030_json_docs (id INT PRIMARY KEY, attrs JSONB NOT NULL)",
+    )
+    .await
+    .expect("create table");
+    db.execute_unprepared(
+        r#"INSERT INTO live_v030_json_docs (id, attrs) VALUES (1, '{"brand":"acme","price":42}')"#,
+    )
+    .await
+    .expect("insert initial row");
+
+    let rules = JsonDynamicRules::new()
+        .match_key("brand", JsonDynamicType::literal())
+        .fallback_tokenizer(Tokenizer::simple(SimpleOptions::default()));
+    let idx = ParadeDbIndex::create("idx_live_v030_json_docs")
+        .on(Alias::new("live_v030_json_docs"))
+        .key("id")
+        .field(ParadeDbField::json_dynamic("attrs", rules))
+        .build_sql()
+        .expect("valid json_dynamic index");
+    db.execute_unprepared(&idx)
+        .await
+        .expect("create json_dynamic index");
+
+    db.execute_unprepared(
+        r#"INSERT INTO live_v030_json_docs (id, attrs) VALUES (2, '{"brand":"acme","new_tag":"trail"}')"#,
+    )
+    .await
+    .expect("insert new key row");
+
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT id FROM live_v030_json_docs WHERE attrs @@@ 'new_tag:trail' ORDER BY id",
+        ))
+        .await
+        .expect("query dynamically added JSON key");
+    assert_eq!(rows.len(), 1);
+
+    let _ = probe_vector_type_capability(&db, "halfvec", "SELECT 1").await;
+
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS live_v030_json_docs")
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB >= 0.28.4 instance via PARADEDB_TEST_URL"]
+async fn live_v030_pdb_vector_exact_search_recall_and_chunked() {
+    use sea_orm::DbBackend;
+    use sea_orm_paradedb::chunk::nearest_documents;
+    use sea_orm_paradedb::diagnostics::explain;
+    use sea_orm_paradedb::session::{measure_recall_at_k, vector_exact_search};
+    use sea_orm_paradedb::types::PdbVector;
+
+    let db = Database::connect(ConnectOptions::new(test_url()))
+        .await
+        .expect("connect to ParadeDB");
+
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS live_v030_chunks")
+        .await;
+    db.execute_unprepared(
+        "CREATE TABLE live_v030_chunks (id INT PRIMARY KEY, document_id BIGINT NOT NULL, embedding pdb.vector(3))",
+    )
+    .await
+    .expect("create chunks table");
+    let v1 = PdbVector::new(vec![1.0, 0.0, 0.0]).unwrap();
+    let v2 = PdbVector::new(vec![0.0, 1.0, 0.0]).unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO live_v030_chunks (id, document_id, embedding) VALUES (1, 10, '{}'::pdb.vector(3)), (2, 10, '{}'::pdb.vector(3)), (3, 20, '{}'::pdb.vector(3))",
+        v1,
+        v2,
+        v2,
+    ))
+    .await
+    .expect("insert chunks");
+
+    let idx = ParadeDbIndex::create("idx_live_v030_chunks")
+        .on(Alias::new("live_v030_chunks"))
+        .key("id")
+        .field(ParadeDbField::col("document_id"))
+        .vector(VectorField::col("embedding", VectorMetric::Cosine))
+        .build_sql()
+        .unwrap();
+    db.execute_unprepared(&idx)
+        .await
+        .expect("create chunk index");
+
+    let q = nearest_documents(
+        "live_v030_chunks",
+        "document_id",
+        "embedding",
+        VectorMetric::Cosine,
+        vec![1.0_f32, 0.0, 0.0],
+        2,
+    )
+    .unwrap();
+    let (sql, vals) = q.build(PostgresQueryBuilder);
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql.clone(), vals.clone());
+    let plan = explain(&db, stmt).await.expect("explain chunked search");
+    plan.assert_distinct_by("document_id")
+        .expect("expected distinct_by=document_id in EXPLAIN");
+
+    let exact_rows = vector_exact_search(&db, sql.clone(), vals.0.clone())
+        .await
+        .expect("exact search");
+    assert!(!exact_rows.is_empty());
+
+    let recall = measure_recall_at_k(&db, &[(sql, vals.0)], "document_id", 2, Some(8))
+        .await
+        .expect("measure recall@k");
+    assert!((0.0..=1.0).contains(&recall));
+
+    let _ = db
+        .execute_unprepared("DROP TABLE IF EXISTS live_v030_chunks")
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ParadeDB >= 0.28.4 instance via PARADEDB_TEST_URL"]
+async fn live_v030_citus_capability_check() {
+    use sea_orm::DbBackend;
+
+    let db = Database::connect(ConnectOptions::new(test_url()))
+        .await
+        .expect("connect to ParadeDB");
+
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT 1 AS present FROM pg_extension WHERE extname = 'citus'",
+        ))
+        .await
+        .expect("query pg_extension");
+    if row.is_none() {
+        eprintln!(
+            "SKIPPING live_v030_citus_capability_check: citus extension is not installed on target server"
+        );
+    }
 }

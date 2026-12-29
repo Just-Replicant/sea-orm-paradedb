@@ -80,7 +80,7 @@ fn search_select() -> Result<sea_orm::Select<mock_items::Entity>, Box<dyn std::e
             mock_items::Column::Description,
             projection,
         )?
-        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id)?
+        .pdb_order_by_score_desc_with_tiebreak(mock_items::Column::Id, mock_items::Column::Id, 10)?
         .pdb_limit(10)?)
 }
 

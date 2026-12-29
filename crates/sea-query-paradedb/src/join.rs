@@ -259,7 +259,7 @@ impl JoinPushdown {
                 None | Some(JoinType::Inner | JoinType::Semi)
             ) {
                 return Err(ValidationError::InvalidJoinConfig(
-                    "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+                    "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.4+"
                         .into(),
                 ));
             }
@@ -302,7 +302,7 @@ impl JoinPushdown {
     ///   join must have its own ParadeDB search predicate**, such as `col ||| ...` or
     ///   `id @@@ pdb.all()`, or ParadeDB will reject `pdb.score(...)`), OR a vector distance
     ///   `ORDER BY` (`<->`, `<=>`, `<#>`) in ascending `NULLS LAST` order on an `INNER` or
-    ///   `SEMI` join (per ParadeDB 0.28.3 join pushdown docs; note `pg_search` 0.28.0 did not
+    ///   `SEMI` join (per ParadeDB 0.28.4+ join pushdown docs; note `pg_search` 0.28.0 did not
     ///   yet push down vector-only joins).
     /// - A top-level `LIMIT` for row-returning joins (aggregate-only joins may omit `LIMIT`).
     /// - No score+vector combination, valid vector `ORDER BY`, and no `WHERE` distance predicate.
@@ -362,7 +362,7 @@ impl JoinPushdown {
             ) || sql_has_non_inner_or_semi_join(&sql))
         {
             return Err(ValidationError::InvalidJoinConfig(
-                "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+                "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.4+"
                     .into(),
             ));
         }
@@ -391,7 +391,7 @@ impl JoinPushdown {
 /// - Requires either a ParadeDB lexical search predicate (each scored table must carry its own
 ///   predicate such as `col ||| ...` or `id @@@ pdb.all()`) OR a vector distance `ORDER BY`
 ///   (`<->`, `<=>`, `<#>`) in ascending `NULLS LAST` order on an `INNER` or `SEMI` join
-///   (per ParadeDB 0.28.3 join pushdown docs; note `pg_search` 0.28.0 did not yet push down
+///   (per ParadeDB 0.28.4+ join pushdown docs; note `pg_search` 0.28.0 did not yet push down
 ///   vector-only joins).
 /// - Requires a top-level `LIMIT` ([`ValidationError::MissingJoinLimit`]).
 /// - Rejects score+vector combinations, invalid vector `ORDER BY`, and `WHERE` vector
@@ -413,7 +413,7 @@ pub fn require_limit(select: &SelectStatement) -> Result<(), ValidationError> {
     }
     if has_vector_order && sql_has_non_inner_or_semi_join(&sql) {
         return Err(ValidationError::InvalidJoinConfig(
-            "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.3"
+            "vector distance ORDER BY join pushdown is only supported on INNER or SEMI joins in ParadeDB 0.28.4+"
                 .into(),
         ));
     }
@@ -665,4 +665,179 @@ fn validate_positive_weight(weight: f64) -> Result<(), ValidationError> {
         )));
     }
     Ok(())
+}
+
+/// Builds a "Top-K then join" CTE that runs the ParadeDB Top-K search first inside
+/// a materialized CTE (`LIMIT k`), then joins an unindexed enrichment table.
+///
+/// Use this when the joined table does not have a ParadeDB index.
+#[derive(Debug, Clone)]
+pub struct TopKThenJoinBuilder {
+    cte_name: String,
+    top_k_query: SelectStatement,
+    join_table: String,
+    join_alias: Option<String>,
+    join_type: JoinType,
+    on_clause: String,
+    select_list: Vec<String>,
+}
+
+impl TopKThenJoinBuilder {
+    /// Creates a new Top-K-then-join CTE builder.
+    #[must_use]
+    pub fn new(
+        cte_name: impl Into<String>,
+        top_k_query: SelectStatement,
+        join_table: impl Into<String>,
+        on_clause: impl Into<String>,
+    ) -> Self {
+        Self {
+            cte_name: cte_name.into(),
+            top_k_query,
+            join_table: join_table.into(),
+            join_alias: None,
+            join_type: JoinType::Inner,
+            on_clause: on_clause.into(),
+            select_list: Vec::new(),
+        }
+    }
+
+    /// Sets the SQL join type (default: `INNER JOIN`).
+    #[must_use]
+    pub const fn join_type(mut self, join_type: JoinType) -> Self {
+        self.join_type = join_type;
+        self
+    }
+
+    /// Sets an optional alias for the joined table.
+    #[must_use]
+    pub fn join_alias(mut self, alias: impl Into<String>) -> Self {
+        self.join_alias = Some(alias.into());
+        self
+    }
+
+    /// Appends a projection expression to the outer `SELECT` list.
+    #[must_use]
+    pub fn select_expr(mut self, expr_sql: impl Into<String>) -> Self {
+        self.select_list.push(expr_sql.into());
+        self
+    }
+
+    /// Builds `(sql, values)`.
+    pub fn build_sql(self) -> Result<(String, sea_query::Values), ValidationError> {
+        if self.cte_name.trim().is_empty()
+            || self.join_table.trim().is_empty()
+            || self.on_clause.trim().is_empty()
+        {
+            return Err(ValidationError::InvalidJoinConfig(
+                "cte_name, join_table, and on_clause must be non-empty".to_string(),
+            ));
+        }
+        if !scoring::select_has_limit(&self.top_k_query) {
+            return Err(ValidationError::MissingJoinLimit);
+        }
+        let (inner_sql, values) = self.top_k_query.build(sea_query::PostgresQueryBuilder);
+        let join_kw = match self.join_type {
+            JoinType::Inner => "INNER JOIN",
+            JoinType::Left => "LEFT JOIN",
+            JoinType::Right => "RIGHT JOIN",
+            JoinType::Full => "FULL OUTER JOIN",
+            JoinType::Cross => "CROSS JOIN",
+            JoinType::Semi | JoinType::Anti => {
+                return Err(ValidationError::InvalidJoinConfig(
+                    "TopKThenJoinBuilder does not accept Semi/Anti join types".to_string(),
+                ));
+            }
+        };
+        let q_cte = format!("\"{}\"", self.cte_name.replace('"', "\"\""));
+        let q_tbl = format!("\"{}\"", self.join_table.replace('"', "\"\""));
+        let tbl_ref = match self.join_alias {
+            Some(a) => format!("{q_tbl} AS \"{}\"", a.replace('"', "\"\"")),
+            None => q_tbl,
+        };
+        let proj = if self.select_list.is_empty() {
+            "*".to_string()
+        } else {
+            self.select_list.join(", ")
+        };
+        let sql = format!(
+            "WITH {q_cte} AS MATERIALIZED ({inner_sql}) SELECT {proj} FROM {q_cte} {join_kw} {tbl_ref} ON {}",
+            self.on_clause
+        );
+        Ok((sql, values))
+    }
+}
+
+/// Generates a `LEFT JOIN LATERAL unnest("<col>") AS "<alias>"("<elem>") ON TRUE`
+/// clause for expanding indexed PostgreSQL array columns.
+pub fn lateral_unnest_sql(
+    array_column: &str,
+    table_alias: &str,
+    element_alias: &str,
+) -> Result<String, ValidationError> {
+    if array_column.trim().is_empty()
+        || table_alias.trim().is_empty()
+        || element_alias.trim().is_empty()
+    {
+        return Err(ValidationError::InvalidJoinConfig(
+            "array_column, table_alias, and element_alias must be non-empty".to_string(),
+        ));
+    }
+    let q_col = format!("\"{}\"", array_column.replace('"', "\"\""));
+    let q_ta = format!("\"{}\"", table_alias.replace('"', "\"\""));
+    let q_ea = format!("\"{}\"", element_alias.replace('"', "\"\""));
+    Ok(format!(
+        "LEFT JOIN LATERAL unnest({q_col}) AS {q_ta}({q_ea}) ON TRUE"
+    ))
+}
+
+/// Helper describing a partitioned-join pair where both ParadeDB indexes
+/// use `WITH (partition_by = '<equi_join_keys>')`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionedJoinSpec {
+    /// Left table name.
+    pub left_table: String,
+    /// Right table name.
+    pub right_table: String,
+    /// Shared equi-join partition key columns.
+    pub partition_keys: Vec<String>,
+}
+
+impl PartitionedJoinSpec {
+    /// Creates a new partitioned-join specification.
+    pub fn new<I, S>(
+        left_table: impl Into<String>,
+        right_table: impl Into<String>,
+        partition_keys: I,
+    ) -> Result<Self, ValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let keys: Vec<String> = partition_keys.into_iter().map(Into::into).collect();
+        if keys.is_empty() {
+            return Err(ValidationError::InvalidJoinConfig(
+                "PartitionedJoinSpec requires at least one partition key".to_string(),
+            ));
+        }
+        Ok(Self {
+            left_table: left_table.into(),
+            right_table: right_table.into(),
+            partition_keys: keys,
+        })
+    }
+
+    /// Applies `partition_by` to a [`crate::indexing::ParadeDbIndexCreateStatement`].
+    #[must_use]
+    pub fn apply_to_index(
+        &self,
+        stmt: crate::indexing::ParadeDbIndexCreateStatement,
+    ) -> crate::indexing::ParadeDbIndexCreateStatement {
+        let cols: Vec<sea_query::Alias> = self
+            .partition_keys
+            .iter()
+            .map(sea_query::Alias::new)
+            .collect();
+        stmt.partition_by(cols)
+    }
 }

@@ -24,7 +24,7 @@ jobs:
         rust-version: ["1.94", "stable"]
     services:
       paradedb:
-        image: paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }}
+        image: paradedb/paradedb:0.28.4-pg${{ matrix.postgres-version }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -43,7 +43,7 @@ jobs:
           toolchain: ${{ matrix.rust-version }}
       - uses: Swatinem/rust-cache@v2
       - name: Record ParadeDB image digest
-        run: docker image inspect paradedb/paradedb:0.28.3-pg${{ matrix.postgres-version }} --format '{{index .RepoDigests 0}}'
+        run: docker image inspect paradedb/paradedb:0.28.4-pg${{ matrix.postgres-version }} --format '{{index .RepoDigests 0}}'
       - name: Run workspace unit, snapshot, and doc tests
         run: |
           cargo test --workspace --all-features
@@ -56,3 +56,33 @@ jobs:
           cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture
           cargo run -p sea-orm-paradedb --example mock_items_search --all-features
           cargo run -p sea-orm-paradedb --example facets_vector_hybrid --all-features
+
+  live-canary-029:
+    name: Canary ParadeDB 0.29 (allow-failure)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    services:
+      paradedb:
+        image: paradedb/paradedb:latest-pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live ParadeDB canary tests
+        env:
+          PARADEDB_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+          PARADEDB_REQUIRE_FLOOR: "1"
+        run: |
+          cargo test -p sea-orm-paradedb --test live_pg17 --all-features -- --ignored --nocapture

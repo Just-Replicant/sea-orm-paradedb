@@ -207,7 +207,11 @@ fn sea_orm_vector_search_unfiltered_ann_and_score_rejection() {
     // Mixing score + vector rejected
     let err = mock_items::Entity::find()
         .filter(mock_items::Column::Description.pdb_match_any("shoes"))
-        .pdb_select_score(mock_items::Column::Id, "score")
+        .pdb_select_score(
+            mock_items::Column::Id,
+            "score",
+            sea_orm_paradedb::search::ScoreVisibility::PrivateIndex,
+        )
         .unwrap()
         .pdb_order_by_distance(
             mock_items::Column::Embedding,

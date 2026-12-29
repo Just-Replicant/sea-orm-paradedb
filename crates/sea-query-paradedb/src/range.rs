@@ -708,3 +708,67 @@ fn parse_offset(value: &str) -> Option<i32> {
     }
     Some(sign * ((hour as i32) * 60 + minute as i32))
 }
+
+/// Builds a native `sea_query::Value::Range` expression for `int4range` when the
+/// `native-range` feature (`sea-query/postgres-range`) is enabled.
+///
+/// Uses `PostgresQueryBuilder` natively without casting text. Keep [`BoundRange`]
+/// for `sqlx` execution until `sea-query-sqlx` supports binding `Value::Range`.
+#[cfg(feature = "native-range")]
+pub fn native_int4_range_expr(
+    lower: RangeLimit<i32>,
+    upper: RangeLimit<i32>,
+) -> Result<Expr, ValidationError> {
+    let _validated = BoundRange::int4(lower.clone(), upper.clone())?;
+    let range = sea_query_postgres_types::range::RangeType::Int4Range(
+        to_sq_bound(lower),
+        to_sq_bound(upper),
+    );
+    Ok(Expr::cust_with_exprs(
+        "$1::int4range",
+        [Expr::val(range.to_string())],
+    ))
+}
+
+/// Builds a native `sea_query::Value::Range` expression for `int8range` when the
+/// `native-range` feature (`sea-query/postgres-range`) is enabled.
+#[cfg(feature = "native-range")]
+pub fn native_int8_range_expr(
+    lower: RangeLimit<i64>,
+    upper: RangeLimit<i64>,
+) -> Result<Expr, ValidationError> {
+    let _validated = BoundRange::int8(lower.clone(), upper.clone())?;
+    let range = sea_query_postgres_types::range::RangeType::Int8Range(
+        to_sq_bound(lower),
+        to_sq_bound(upper),
+    );
+    Ok(Expr::cust_with_exprs(
+        "$1::int8range",
+        [Expr::val(range.to_string())],
+    ))
+}
+
+/// Builds a native `pdb.range($1)` query using `sea_query::Value::Range` when
+/// the `native-range` feature is enabled.
+#[cfg(feature = "native-range")]
+pub fn native_int4_range(
+    lower: RangeLimit<i32>,
+    upper: RangeLimit<i32>,
+) -> Result<PdbQuery, ValidationError> {
+    let expr = native_int4_range_expr(lower, upper)?;
+    Ok(PdbQuery::from_expr(Expr::cust_with_exprs(
+        format!("{FN_RANGE}($1)"),
+        [expr],
+    )))
+}
+
+#[cfg(feature = "native-range")]
+fn to_sq_bound<T: Clone + std::fmt::Display>(
+    limit: RangeLimit<T>,
+) -> sea_query_postgres_types::range::RangeBound<T> {
+    match limit {
+        RangeLimit::Unbounded => sea_query_postgres_types::range::RangeBound::Unbounded,
+        RangeLimit::Inclusive(v) => sea_query_postgres_types::range::RangeBound::Inclusive(v),
+        RangeLimit::Exclusive(v) => sea_query_postgres_types::range::RangeBound::Exclusive(v),
+    }
+}
